@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, ShieldCheck, Unlock, UserPlus, X } from 'lucide-react';
+import { startAuthentication } from '@simplewebauthn/browser';
+import { ArrowRight, Fingerprint, KeyRound, ShieldCheck, Unlock, UserPlus, X } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api';
 import { signInWithGooglePopup } from '../lib/firebase';
 import type { Language, UserProfile } from '../types';
@@ -23,6 +24,7 @@ interface AuthStatusResponse {
 type TopPortal = 'client' | 'staff' | 'admin';
 type StaffPortal = 'receptionist' | 'designer' | 'photographer';
 type ActionTab = 'signin' | 'signup';
+type AdminRecoveryMode = 'none' | 'backup_code';
 
 export const AuthModal: React.FC<AuthModalProps> = ({
   initialMode,
@@ -34,12 +36,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [staffType, setStaffType] = useState<StaffPortal>('receptionist');
   const [actionTab, setActionTab] = useState<ActionTab>('signin');
   const [showTeamSetup, setShowTeamSetup] = useState(false);
+  const [adminRecoveryMode, setAdminRecoveryMode] = useState<AdminRecoveryMode>('none');
 
   const [status, setStatus] = useState<AuthStatusResponse | null>(null);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
+  const [recoveryCode, setRecoveryCode] = useState('');
+  const [recoveryNewPassword, setRecoveryNewPassword] = useState('');
   const [passcode, setPasscode] = useState('');
   const [includeStarterTeam, setIncludeStarterTeam] = useState(true);
   const [teamPassword, setTeamPassword] = useState('');
@@ -133,6 +138,87 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       onAuthenticated(res.user, res.token);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handlePasskeySignIn = async () => {
+    setError(null);
+    if (!window.PublicKeyCredential) {
+      setError('Passkey sign-in is not supported in this browser or embedded iframe. Use Backup Code or Google recovery.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const { options, challengeId } = await apiRequest<{ options: Record<string, unknown>; challengeId: string }>(
+        '/api/auth/passkey/login-options',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            email: email.trim() || undefined,
+            expectedPortal: resolvedTargetPortal,
+          }),
+        }
+      );
+      const assertion = await startAuthentication({ optionsJSON: options as never });
+      const res = await apiRequest<{ token: string; user: UserProfile }>('/api/auth/passkey/login-verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          challengeId,
+          response: assertion,
+          expectedPortal: resolvedTargetPortal,
+        }),
+      });
+      setAuthToken(res.token);
+      onAuthenticated(res.user, res.token);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Passkey authentication failed.';
+      if (/NotAllowedError|SecurityError|iframe|cross-origin/i.test(msg)) {
+        setError('Passkey prompt was cancelled or restricted in this iframe. Please use your Backup Recovery Code or Linked Google Account.');
+      } else {
+        setError(msg);
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRecoveryCodeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setLoading(true);
+    try {
+      const res = await apiRequest<{ token: string; user: UserProfile }>('/api/auth/recovery-code-login', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: email.trim(),
+          code: recoveryCode.trim(),
+          newPassword: recoveryNewPassword.trim() || undefined,
+        }),
+      });
+      setAuthToken(res.token);
+      onAuthenticated(res.user, res.token);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid backup recovery code.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleAdminGoogleRecovery = async () => {
+    setError(null);
+    setLoading(true);
+    try {
+      const idToken = await signInWithGooglePopup();
+      const res = await apiRequest<{ token: string; user: UserProfile }>('/api/auth/admin-google-recovery', {
+        method: 'POST',
+        body: JSON.stringify({ idToken }),
+      });
+      setAuthToken(res.token);
+      onAuthenticated(res.user, res.token);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Admin Google recovery failed.');
     } finally {
       setLoading(false);
     }
@@ -481,6 +567,97 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   {loading ? 'Creating account...' : `Create ${portalRoleLabel} Account`}
                 </button>
               </form>
+            )}
+
+            {/* Staff & Admin Passkey + Admin Recovery Controls */}
+            {portal !== 'client' && (
+              <div className="mt-4 border-t border-stone-200 pt-3 space-y-2.5">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={handlePasskeySignIn}
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-stone-300 bg-stone-50 px-3 py-2 text-[11px] font-medium text-[#111315] hover:bg-stone-100 cursor-pointer disabled:opacity-50"
+                  >
+                    <Fingerprint className="h-3.5 w-3.5 text-[#0E5D2D]" />
+                    Sign In with Passkey
+                  </button>
+                  {portal === 'admin' && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={() =>
+                          setAdminRecoveryMode((m) => (m === 'backup_code' ? 'none' : 'backup_code'))
+                        }
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-900 hover:bg-amber-100 cursor-pointer disabled:opacity-50"
+                      >
+                        <KeyRound className="h-3.5 w-3.5 text-amber-700" />
+                        Use Backup Code
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={handleAdminGoogleRecovery}
+                        className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-stone-300 bg-white px-3 py-2 text-[11px] font-medium text-stone-700 hover:bg-stone-50 cursor-pointer disabled:opacity-50"
+                      >
+                        Recover Admin Access via Verified Linked Google Account
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {portal === 'admin' && adminRecoveryMode === 'backup_code' && (
+                  <form
+                    onSubmit={handleRecoveryCodeSubmit}
+                    className="rounded-xl border border-amber-200 bg-amber-50/70 p-3 space-y-2"
+                  >
+                    <p className="text-[11px] font-semibold text-amber-950">
+                      One-Time Admin Backup Recovery Code
+                    </p>
+                    <input
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="Admin account email"
+                      className="w-full rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs"
+                    />
+                    <input
+                      type="text"
+                      required
+                      value={recoveryCode}
+                      onChange={(e) => setRecoveryCode(e.target.value)}
+                      placeholder="Backup code (e.g. XXXX-XXXX)"
+                      className="w-full rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-mono uppercase"
+                    />
+                    <input
+                      type="password"
+                      minLength={6}
+                      value={recoveryNewPassword}
+                      onChange={(e) => setRecoveryNewPassword(e.target.value)}
+                      placeholder="Optional new password to set immediately"
+                      className="w-full rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs"
+                    />
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setAdminRecoveryMode('none')}
+                        className="px-2.5 py-1 text-[11px] text-stone-600 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={loading}
+                        className="rounded-lg bg-amber-700 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-800 cursor-pointer"
+                      >
+                        Verify Code &amp; Sign In
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
             )}
           </>
         )}

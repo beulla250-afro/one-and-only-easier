@@ -27,6 +27,7 @@ import { ChatPanel } from './ChatPanel';
 import { CompanyLogo } from './CompanyLogo';
 import { FieldPanel } from './FieldPanel';
 import { JobCardBadge } from './JobCardBadge';
+import { UserAccountMenu } from './UserAccountMenu';
 
 interface WorkerWorkspaceProps {
   user: UserProfile;
@@ -57,6 +58,7 @@ export const WorkerWorkspace: React.FC<WorkerWorkspaceProps> = ({
 
   const [showNewThread, setShowNewThread] = useState(false);
   const [threadTitle, setThreadTitle] = useState('');
+  const [onlineIds, setOnlineIds] = useState<Set<string>>(() => realtimeClient.getOnlineUserIds());
 
   const loadAll = async () => {
     const [chatRes, jobRes, workerRes, notifRes] = await Promise.all([
@@ -76,6 +78,7 @@ export const WorkerWorkspace: React.FC<WorkerWorkspaceProps> = ({
 
   useEffect(() => {
     loadAll().catch(() => {});
+    return realtimeClient.subscribePresence((ids) => setOnlineIds(ids));
   }, []);
 
   useEffect(() => {
@@ -105,6 +108,26 @@ export const WorkerWorkspace: React.FC<WorkerWorkspaceProps> = ({
 
   const handleTickFinished = async (jobId: string) => {
     await apiRequest(`/api/jobs/${jobId}/tick-finished`, { method: 'POST' });
+    await loadAll();
+  };
+
+  const handleSubmitCompletion = async (
+    jobId: string,
+    payload: { completionNotes: string; completionAttachmentIds: string[]; photoCount?: number }
+  ) => {
+    if (payload.photoCount !== undefined) {
+      await apiRequest(`/api/jobs/${jobId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ photoCount: payload.photoCount }),
+      }).catch(() => {});
+    }
+    await apiRequest(`/api/jobs/${jobId}/complete`, {
+      method: 'POST',
+      body: JSON.stringify({
+        completionNotes: payload.completionNotes,
+        completionAttachmentIds: payload.completionAttachmentIds,
+      }),
+    });
     await loadAll();
   };
 
@@ -156,12 +179,6 @@ export const WorkerWorkspace: React.FC<WorkerWorkspaceProps> = ({
   };
 
   const roleLabel = user.worker_category_name || 'Creative Staff';
-  const initials = user.name
-    .split(' ')
-    .map((p) => p[0])
-    .slice(0, 2)
-    .join('')
-    .toUpperCase();
 
   return (
     <div className="min-h-screen bg-[#0D0F13] text-stone-100 flex flex-col lg:flex-row pb-16 lg:pb-0">
@@ -330,19 +347,21 @@ export const WorkerWorkspace: React.FC<WorkerWorkspaceProps> = ({
             >
               Public Site
             </button>
-            <button
-              type="button"
-              onClick={onLogout}
-              className="hover:text-white cursor-pointer whitespace-nowrap"
-            >
-              Log out
-            </button>
-            <div
-              title={user.name}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/15 bg-white/10 text-xs font-semibold text-white"
-            >
-              {initials}
-            </div>
+            <UserAccountMenu
+              user={user}
+              lang={user.preferred_language || 'en'}
+              darkMode
+              onChangeLang={(nextLang) => {
+                apiRequest<{ user: UserProfile }>('/api/account/profile', {
+                  method: 'PATCH',
+                  body: JSON.stringify({ preferredLanguage: nextLang }),
+                })
+                  .then((r) => onUserUpdated?.(r.user))
+                  .catch(() => {});
+              }}
+              onUserUpdated={(u) => onUserUpdated?.(u)}
+              onLogout={onLogout}
+            />
           </nav>
         </header>
 
@@ -542,16 +561,22 @@ export const WorkerWorkspace: React.FC<WorkerWorkspaceProps> = ({
                 </div>
 
                 <div className="rounded-2xl border border-white/10 bg-[#13161D] p-4">
-                  <h3 className="font-display text-xs font-semibold text-stone-300">Colleagues</h3>
+                  <h3 className="font-display text-xs font-semibold text-stone-300">Colleagues (Live Presence)</h3>
                   <div className="mt-2 max-h-44 space-y-1.5 overflow-y-auto text-xs">
-                    {workers.map((w) => (
-                      <div key={w.id} className="flex items-center justify-between py-1 border-b border-white/10 last:border-0">
-                        <span className="truncate text-white">{w.name}</span>
-                        <span className="text-[11px] text-stone-400 shrink-0">
-                          {w.worker_category_name || w.role}
-                        </span>
-                      </div>
-                    ))}
+                    {workers.map((w) => {
+                      const live = onlineIds.has(w.id) || !!w.is_online;
+                      return (
+                        <div key={w.id} className="flex items-center justify-between py-1 border-b border-white/10 last:border-0">
+                          <span className="flex items-center gap-2 truncate text-white">
+                            <span className={`h-2 w-2 rounded-full shrink-0 ${live ? 'bg-emerald-400' : 'bg-stone-500'}`} />
+                            <span className="truncate">{w.name}</span>
+                          </span>
+                          <span className="text-[11px] text-stone-400 shrink-0">
+                            {w.worker_category_name || w.role}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               </div>
@@ -564,6 +589,7 @@ export const WorkerWorkspace: React.FC<WorkerWorkspaceProps> = ({
                   darkMode
                   onUserUpdated={onUserUpdated}
                   onTickFinished={handleTickFinished}
+                  onSubmitCompletion={handleSubmitCompletion}
                   onRejectJob={handleReject}
                   onUpdateJobStatus={handleUpdateStatus}
                   onOpenJobChat={(chatId) => {
@@ -594,6 +620,7 @@ export const WorkerWorkspace: React.FC<WorkerWorkspaceProps> = ({
                       viewerRole="worker"
                       darkMode
                       onTickFinished={handleTickFinished}
+                      onSubmitCompletion={handleSubmitCompletion}
                       onReject={handleReject}
                       onUpdateStatus={handleUpdateStatus}
                       onOpenJobChat={(chatId) => {
@@ -612,7 +639,7 @@ export const WorkerWorkspace: React.FC<WorkerWorkspaceProps> = ({
           {/* ============================================================== */}
           {tab === 'field' && (
             <div className="mt-2">
-              <FieldPanel viewerRole="worker" darkMode accent="teal" />
+              <FieldPanel viewerRole="worker" user={user} darkMode accent="teal" />
             </div>
           )}
 
@@ -636,7 +663,21 @@ export const WorkerWorkspace: React.FC<WorkerWorkspaceProps> = ({
                   <p className="py-6 text-center text-xs text-stone-400">No notifications yet.</p>
                 ) : (
                   notifications.map((n) => (
-                    <div key={n.id} className="flex items-start justify-between gap-4 py-3">
+                    <button
+                      key={n.id}
+                      type="button"
+                      onClick={() => {
+                        if (n.link_chat_id) {
+                          setActiveChatId(n.link_chat_id);
+                          setTab('chat');
+                        } else if (n.kind === 'field_entry') {
+                          setTab('field');
+                        } else if (n.link_job_id) {
+                          setTab('jobs');
+                        }
+                      }}
+                      className="flex w-full items-start justify-between gap-4 py-3 text-left hover:bg-white/[0.03] px-2 rounded-lg cursor-pointer"
+                    >
                       <div>
                         <p className={`text-xs font-semibold ${n.is_read ? 'text-stone-400' : 'text-white'}`}>
                           {n.title}
@@ -646,7 +687,7 @@ export const WorkerWorkspace: React.FC<WorkerWorkspaceProps> = ({
                       <span className="font-mono text-[11px] text-stone-500 shrink-0">
                         {new Date(n.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                       </span>
-                    </div>
+                    </button>
                   ))
                 )}
               </div>

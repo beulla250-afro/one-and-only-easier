@@ -1,5 +1,17 @@
 import React, { useState } from 'react';
-import { AlertTriangle, Check, MessageSquare, Printer, Truck, XCircle } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  MessageSquare,
+  Paperclip,
+  Printer,
+  RotateCcw,
+  Truck,
+  Upload,
+  XCircle,
+} from 'lucide-react';
+import { uploadFileChunked } from '../lib/api';
 import type { JobCard, JobStatus, UserRole } from '../types';
 
 interface JobCardBadgeProps {
@@ -7,6 +19,15 @@ interface JobCardBadgeProps {
   viewerRole: UserRole;
   darkMode?: boolean;
   onTickFinished?: (jobId: string) => Promise<void>;
+  onSubmitCompletion?: (
+    jobId: string,
+    payload: { completionNotes: string; completionAttachmentIds: string[]; photoCount?: number }
+  ) => Promise<void>;
+  onReviewJob?: (
+    jobId: string,
+    decision: 'approve' | 'request_corrections' | 'deliver',
+    reviewNotes?: string
+  ) => Promise<void>;
   onReject?: (jobId: string, reason: string) => Promise<void>;
   onUpdateStatus?: (jobId: string, status: JobStatus, extra?: Record<string, unknown>) => Promise<void>;
   onSendUrgentReminder?: (jobId: string) => Promise<void>;
@@ -16,8 +37,12 @@ interface JobCardBadgeProps {
 
 const lightStatusColorMap: Record<JobStatus, string> = {
   Quoted: 'text-stone-700',
+  Assigned: 'text-sky-700',
   Paid: 'text-emerald-700',
   'In progress': 'text-blue-700',
+  'Awaiting Approval': 'text-amber-700',
+  'Needs Corrections': 'text-orange-700',
+  Approved: 'text-emerald-800',
   Rejected: 'text-red-700',
   'Client review': 'text-amber-700',
   Finished: 'text-emerald-700',
@@ -27,8 +52,12 @@ const lightStatusColorMap: Record<JobStatus, string> = {
 
 const darkStatusColorMap: Record<JobStatus, string> = {
   Quoted: 'text-stone-300',
+  Assigned: 'text-sky-300',
   Paid: 'text-emerald-400',
   'In progress': 'text-cyan-300',
+  'Awaiting Approval': 'text-amber-300',
+  'Needs Corrections': 'text-orange-300',
+  Approved: 'text-emerald-400',
   Rejected: 'text-red-400',
   'Client review': 'text-amber-300',
   Finished: 'text-emerald-400',
@@ -41,6 +70,8 @@ export const JobCardBadge: React.FC<JobCardBadgeProps> = ({
   viewerRole,
   darkMode = false,
   onTickFinished,
+  onSubmitCompletion,
+  onReviewJob,
   onReject,
   onUpdateStatus,
   onSendUrgentReminder,
@@ -49,11 +80,21 @@ export const JobCardBadge: React.FC<JobCardBadgeProps> = ({
 }) => {
   const [showRejectBox, setShowRejectBox] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
+  const [showCompleteBox, setShowCompleteBox] = useState(false);
+  const [completionNotes, setCompletionNotes] = useState('');
+  const [completionFiles, setCompletionFiles] = useState<Array<{ id: string; name: string }>>([]);
+  const [uploadingProof, setUploadingProof] = useState(false);
+
+  const [showCorrectionsBox, setShowCorrectionsBox] = useState(false);
+  const [correctionNotes, setCorrectionNotes] = useState('');
+
   const [photoCountInput, setPhotoCountInput] = useState(job.photo_count ? String(job.photo_count) : '');
   const [busy, setBusy] = useState(false);
 
   const isWorker = viewerRole === 'worker';
   const isReceptionOrManager = viewerRole === 'receptionist' || viewerRole === 'manager';
+
+  const isTerminalOrWaiting = ['Awaiting Approval', 'Approved', 'Finished', 'Printed', 'Delivered'].includes(job.status);
 
   const handleRejectSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -63,6 +104,55 @@ export const JobCardBadge: React.FC<JobCardBadgeProps> = ({
       await onReject(job.id, rejectReason.trim());
       setShowRejectBox(false);
       setRejectReason('');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadCompletionFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    setUploadingProof(true);
+    try {
+      for (const file of files.slice(0, 10)) {
+        const uploaded = await uploadFileChunked(job.workmate_chat_id || null, file, 'final_delivery');
+        setCompletionFiles((prev) => [...prev, { id: uploaded.id, name: uploaded.original_name }]);
+      }
+    } finally {
+      setUploadingProof(false);
+    }
+  };
+
+  const handleCompleteSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      if (onSubmitCompletion) {
+        await onSubmitCompletion(job.id, {
+          completionNotes: completionNotes.trim(),
+          completionAttachmentIds: completionFiles.map((f) => f.id),
+          photoCount: job.card_type === 'photography' && photoCountInput ? Number(photoCountInput) : undefined,
+        });
+      } else if (onTickFinished) {
+        await onTickFinished(job.id);
+      }
+      setShowCompleteBox(false);
+      setCompletionNotes('');
+      setCompletionFiles([]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCorrectionSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onReviewJob || correctionNotes.trim().length < 3) return;
+    setBusy(true);
+    try {
+      await onReviewJob(job.id, 'request_corrections', correctionNotes.trim());
+      setShowCorrectionsBox(false);
+      setCorrectionNotes('');
     } finally {
       setBusy(false);
     }
@@ -81,7 +171,7 @@ export const JobCardBadge: React.FC<JobCardBadgeProps> = ({
   return (
     <div className={containerCls}>
       <div className={`flex flex-wrap items-center justify-between gap-2 border-b pb-2.5 ${dividerCls}`}>
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className={`font-mono font-semibold tabular-nums ${darkMode ? 'text-white' : 'text-[#111315]'}`}>
             {job.job_number}
           </span>
@@ -91,6 +181,24 @@ export const JobCardBadge: React.FC<JobCardBadgeProps> = ({
           <span className={`font-mono tabular-nums ${darkMode ? 'text-stone-400' : 'text-stone-500'}`}>
             {job.job_date}
           </span>
+          {job.priority && job.priority !== 'normal' && (
+            <>
+              <span aria-hidden="true" className={darkMode ? 'text-stone-500' : ''}>·</span>
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                  job.priority === 'urgent'
+                    ? darkMode
+                      ? 'bg-red-500/20 text-red-300'
+                      : 'bg-red-100 text-red-700'
+                    : darkMode
+                    ? 'bg-amber-500/20 text-amber-300'
+                    : 'bg-amber-100 text-amber-800'
+                }`}
+              >
+                {job.priority}
+              </span>
+            </>
+          )}
           {job.is_urgent === 1 && (
             <>
               <span aria-hidden="true" className={darkMode ? 'text-stone-500' : ''}>·</span>
@@ -103,7 +211,7 @@ export const JobCardBadge: React.FC<JobCardBadgeProps> = ({
         </div>
 
         <span className={`text-xs font-semibold ${statusMap[job.status] || (darkMode ? 'text-stone-300' : 'text-stone-700')}`}>
-          {job.status === 'Finished' ? '✓ Finished' : job.status}
+          {job.status === 'Finished' || job.status === 'Approved' ? `✓ ${job.status}` : job.status}
         </span>
       </div>
 
@@ -113,27 +221,35 @@ export const JobCardBadge: React.FC<JobCardBadgeProps> = ({
           <p className={valueCls}>{job.client_name}</p>
         </div>
         <div>
-          <p className={labelCls}>Job</p>
+          <p className={labelCls}>Job / Service</p>
           <p className={valueCls}>{job.job_title}</p>
         </div>
 
-        {job.card_type !== 'photography' && (
-          <>
-            {job.size_spec && (
-              <div>
-                <p className={labelCls}>Size</p>
-                <p className={`font-mono text-xs tabular-nums ${subValueCls}`}>{job.size_spec}</p>
-              </div>
-            )}
-            {(job.offered_time || job.due_time) && (
-              <div>
-                <p className={labelCls}>Schedule</p>
-                <p className={`font-mono text-xs tabular-nums ${subValueCls}`}>
-                  Offered {job.offered_time || '—'} · End {job.due_time || '—'}
-                </p>
-              </div>
-            )}
-          </>
+        {job.size_spec && (
+          <div>
+            <p className={labelCls}>Size</p>
+            <p className={`font-mono text-xs tabular-nums ${subValueCls}`}>{job.size_spec}</p>
+          </div>
+        )}
+        {job.quantity_spec && (
+          <div>
+            <p className={labelCls}>Quantity / Spec</p>
+            <p className={`text-xs font-medium ${subValueCls}`}>{job.quantity_spec}</p>
+          </div>
+        )}
+        {(job.offered_time || job.due_time) && (
+          <div>
+            <p className={labelCls}>Schedule</p>
+            <p className={`font-mono text-xs tabular-nums ${subValueCls}`}>
+              Offered {job.offered_time || '—'} · End {job.due_time || '—'}
+            </p>
+          </div>
+        )}
+        {job.deadline_date && (
+          <div>
+            <p className={labelCls}>Deadline</p>
+            <p className={`font-mono text-xs tabular-nums ${subValueCls}`}>{job.deadline_date}</p>
+          </div>
         )}
 
         {job.card_type === 'photography' && (
@@ -156,10 +272,50 @@ export const JobCardBadge: React.FC<JobCardBadgeProps> = ({
         </div>
       </div>
 
-      {job.description && (
-        <div className={`mt-3 text-xs ${darkMode ? 'text-stone-300' : 'text-stone-600'}`}>
-          <span className={`font-medium ${darkMode ? 'text-stone-200' : 'text-stone-700'}`}>Notes: </span>
-          {job.description}
+      {(job.requirements || job.description) && (
+        <div className={`mt-3 space-y-1 text-xs ${darkMode ? 'text-stone-300' : 'text-stone-600'}`}>
+          {job.requirements && (
+            <p>
+              <span className={`font-medium ${darkMode ? 'text-stone-200' : 'text-stone-700'}`}>Requirements: </span>
+              {job.requirements}
+            </p>
+          )}
+          {job.description && (
+            <p>
+              <span className={`font-medium ${darkMode ? 'text-stone-200' : 'text-stone-700'}`}>Notes: </span>
+              {job.description}
+            </p>
+          )}
+        </div>
+      )}
+
+      {job.completion_notes && (
+        <div
+          className={`mt-3 rounded-lg border px-3 py-2 text-xs ${
+            darkMode
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+          }`}
+        >
+          <span className="font-semibold">Completion Note: </span>
+          {job.completion_notes}
+        </div>
+      )}
+
+      {job.review_notes && (
+        <div
+          className={`mt-3 rounded-lg border px-3 py-2 text-xs ${
+            job.status === 'Needs Corrections'
+              ? darkMode
+                ? 'border-orange-500/35 bg-orange-500/10 text-orange-200'
+                : 'border-orange-200 bg-orange-50 text-orange-900'
+              : darkMode
+              ? 'border-white/10 bg-white/[0.04] text-stone-200'
+              : 'border-stone-200 bg-stone-50 text-stone-800'
+          }`}
+        >
+          <span className="font-semibold">Reception Review: </span>
+          {job.review_notes}
         </div>
       )}
 
@@ -214,30 +370,30 @@ export const JobCardBadge: React.FC<JobCardBadgeProps> = ({
               }`}
             >
               <MessageSquare className="h-3.5 w-3.5" />
-              Open Private Job Chat
+              Private Job Chat
             </button>
           )}
 
-          {onTickFinished && job.status !== 'Finished' && job.status !== 'Printed' && job.status !== 'Delivered' && (
+          {/* Worker / Staff Completion Submission */}
+          {(onSubmitCompletion || onTickFinished) && !isTerminalOrWaiting && (
             <button
               type="button"
               disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  await onTickFinished(job.id);
-                } finally {
-                  setBusy(false);
+              onClick={() => {
+                if (onSubmitCompletion) {
+                  setShowCompleteBox((v) => !v);
+                } else if (onTickFinished) {
+                  void onTickFinished(job.id);
                 }
               }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 cursor-pointer whitespace-nowrap shrink-0"
             >
-              <Check className="h-3.5 w-3.5" />
-              Tick Finished
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              {onSubmitCompletion ? 'Mark Completed / Submit' : 'Tick Finished'}
             </button>
           )}
 
-          {isWorker && onReject && job.status !== 'Rejected' && job.status !== 'Finished' && (
+          {isWorker && onReject && job.status !== 'Rejected' && !isTerminalOrWaiting && (
             <button
               type="button"
               onClick={() => setShowRejectBox((v) => !v)}
@@ -250,6 +406,30 @@ export const JobCardBadge: React.FC<JobCardBadgeProps> = ({
               <XCircle className="h-3.5 w-3.5" />
               Reject Job
             </button>
+          )}
+
+          {/* Reception / Manager Approval Workflow */}
+          {isReceptionOrManager && onReviewJob && job.status === 'Awaiting Approval' && (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void onReviewJob(job.id, 'approve')}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Check className="h-3.5 w-3.5" />
+                Approve Completion
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setShowCorrectionsBox((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-orange-400/50 bg-orange-500/10 px-3 py-1.5 text-xs font-medium text-orange-400 hover:bg-orange-500/20 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Request Corrections
+              </button>
+            </>
           )}
 
           {isReceptionOrManager && onOpenPaymentModal && (
@@ -294,33 +474,41 @@ export const JobCardBadge: React.FC<JobCardBadgeProps> = ({
             </div>
           )}
 
-          {isReceptionOrManager && onUpdateStatus && job.status === 'Finished' && (
+          {isReceptionOrManager && onUpdateStatus && (job.status === 'Finished' || job.status === 'Approved') && (
             <button
               type="button"
               onClick={() => onUpdateStatus(job.id, 'Printed')}
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 cursor-pointer whitespace-nowrap shrink-0"
             >
               <Printer className="h-3.5 w-3.5" />
-              Mark Printed (Accountant)
+              Mark Printed
             </button>
           )}
 
-          {isReceptionOrManager && onUpdateStatus && (job.status === 'Printed' || job.status === 'Finished') && (
-            <button
-              type="button"
-              onClick={() => onUpdateStatus(job.id, 'Delivered')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 ${
-                darkMode
-                  ? 'bg-white text-[#0D0F13] hover:bg-stone-200'
-                  : 'bg-[#111315] text-white hover:bg-stone-800'
-              }`}
-            >
-              <Truck className="h-3.5 w-3.5" />
-              Mark Delivered
-            </button>
-          )}
+          {isReceptionOrManager &&
+            (onReviewJob || onUpdateStatus) &&
+            (job.status === 'Printed' || job.status === 'Finished' || job.status === 'Approved') && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (onReviewJob) {
+                    void onReviewJob(job.id, 'deliver');
+                  } else if (onUpdateStatus) {
+                    void onUpdateStatus(job.id, 'Delivered');
+                  }
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium cursor-pointer whitespace-nowrap shrink-0 ${
+                  darkMode
+                    ? 'bg-white text-[#0D0F13] hover:bg-stone-200'
+                    : 'bg-[#111315] text-white hover:bg-stone-800'
+                }`}
+              >
+                <Truck className="h-3.5 w-3.5" />
+                Mark Delivered
+              </button>
+            )}
 
-          {isReceptionOrManager && onSendUrgentReminder && job.status !== 'Finished' && job.status !== 'Delivered' && (
+          {isReceptionOrManager && onSendUrgentReminder && !['Finished', 'Approved', 'Delivered'].includes(job.status) && (
             <button
               type="button"
               onClick={() => onSendUrgentReminder(job.id)}
@@ -332,6 +520,116 @@ export const JobCardBadge: React.FC<JobCardBadgeProps> = ({
             </button>
           )}
         </div>
+      )}
+
+      {/* Submit Completion Drawer */}
+      {showCompleteBox && (
+        <form onSubmit={handleCompleteSubmit} className={`mt-3 space-y-2.5 border-t pt-3 ${dividerCls}`}>
+          <label className={`block text-xs font-semibold ${darkMode ? 'text-emerald-300' : 'text-emerald-800'}`}>
+            Submit Completed Work to Reception for Approval
+          </label>
+          {job.card_type === 'photography' && (
+            <div className="flex items-center gap-2">
+              <label className={`text-xs ${mutedTextCls(darkMode)}`}>Final Photos Count:</label>
+              <input
+                type="number"
+                min={0}
+                value={photoCountInput}
+                onChange={(e) => setPhotoCountInput(e.target.value)}
+                placeholder="e.g. 24"
+                className={`w-28 rounded-lg border px-2.5 py-1 text-xs font-mono ${
+                  darkMode ? 'border-white/15 bg-[#0D0F13] text-white' : 'border-stone-300 bg-white'
+                }`}
+              />
+            </div>
+          )}
+          <textarea
+            rows={2}
+            value={completionNotes}
+            onChange={(e) => setCompletionNotes(e.target.value)}
+            placeholder="Delivery notes, print readiness, or link summary for reception..."
+            className={`w-full rounded-lg border px-3 py-2 text-xs focus:outline-none ${
+              darkMode ? 'border-white/15 bg-[#0D0F13] text-white' : 'border-stone-300 bg-white text-[#111315]'
+            }`}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs cursor-pointer ${
+                darkMode
+                  ? 'border-white/15 bg-white/[0.04] text-stone-200 hover:bg-white/10'
+                  : 'border-stone-300 bg-stone-50 text-stone-700 hover:bg-stone-100'
+              }`}
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>{uploadingProof ? 'Uploading...' : 'Attach Deliverable Files'}</span>
+              <input type="file" multiple className="hidden" disabled={uploadingProof} onChange={handleUploadCompletionFile} />
+            </label>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowCompleteBox(false)}
+                className="rounded-lg px-3 py-1 text-xs text-stone-400 hover:text-white cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy || uploadingProof}
+                className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 cursor-pointer disabled:opacity-50"
+              >
+                {busy ? 'Submitting...' : 'Submit for Approval'}
+              </button>
+            </div>
+          </div>
+          {completionFiles.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {completionFiles.map((f) => (
+                <span
+                  key={f.id}
+                  className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300"
+                >
+                  <Paperclip className="h-3 w-3" /> {f.name}
+                </span>
+              ))}
+            </div>
+          )}
+        </form>
+      )}
+
+      {/* Request Corrections Drawer */}
+      {showCorrectionsBox && (
+        <form onSubmit={handleCorrectionSubmit} className={`mt-3 space-y-2 border-t pt-3 ${dividerCls}`}>
+          <label className={`block text-xs font-medium ${darkMode ? 'text-orange-300' : 'text-orange-800'}`}>
+            Correction instructions for {job.assigned_worker_name || 'worker'}:
+          </label>
+          <input
+            type="text"
+            required
+            minLength={3}
+            value={correctionNotes}
+            onChange={(e) => setCorrectionNotes(e.target.value)}
+            placeholder="Describe exact adjustments needed before approval..."
+            className={`w-full rounded-lg border px-3 py-1.5 text-xs focus:outline-none ${
+              darkMode ? 'border-orange-500/35 bg-[#0D0F13] text-white' : 'border-orange-300 bg-white text-[#111315]'
+            }`}
+          />
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowCorrectionsBox(false)}
+              className="rounded-lg px-3 py-1 text-xs text-stone-400 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={busy}
+              className="rounded-lg bg-orange-600 px-3 py-1 text-xs font-medium text-white hover:bg-orange-500 cursor-pointer"
+            >
+              Send Correction Request
+            </button>
+          </div>
+        </form>
       )}
 
       {showRejectBox && (
@@ -375,3 +673,7 @@ export const JobCardBadge: React.FC<JobCardBadgeProps> = ({
     </div>
   );
 };
+
+function mutedTextCls(dark: boolean): string {
+  return dark ? 'text-stone-400' : 'text-stone-500';
+}

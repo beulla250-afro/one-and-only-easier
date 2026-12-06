@@ -5,6 +5,7 @@ import {
   CheckCheck,
   Download,
   Edit3,
+  Eye,
   FileArchive,
   FileText,
   Film,
@@ -16,11 +17,13 @@ import {
   Pause,
   Play,
   Send,
+  Settings2,
   Sparkles,
   Square,
   Sun,
   Trash2,
   UploadCloud,
+  Users,
   X,
 } from 'lucide-react';
 import { apiRequest, getAuthToken, uploadFileChunked } from '../lib/api';
@@ -32,9 +35,20 @@ import type {
   CompanyInfo,
   JobCard,
   JobStatus,
+  MessageReadReceiptItem,
   UserProfile,
 } from '../types';
 import { JobCardBadge } from './JobCardBadge';
+
+interface ParticipantItem {
+  id: string;
+  name: string;
+  role: string;
+  avatar_url?: string | null;
+  worker_category_name?: string | null;
+  participant_role?: string;
+  is_online?: boolean;
+}
 
 interface ChatPanelProps {
   chat: ChatThread | null;
@@ -44,7 +58,17 @@ interface ChatPanelProps {
   onUserUpdated?: (updated: UserProfile) => void;
   onOpenCreateJobCard?: () => void;
   onOpenJobChat?: (chatId: string) => void;
+  onManageGroup?: (chat: ChatThread) => void;
   onTickFinished?: (jobId: string) => Promise<void>;
+  onSubmitCompletion?: (
+    jobId: string,
+    payload: { completionNotes: string; completionAttachmentIds: string[]; photoCount?: number }
+  ) => Promise<void>;
+  onReviewJob?: (
+    jobId: string,
+    decision: 'approve' | 'request_corrections' | 'deliver',
+    reviewNotes?: string
+  ) => Promise<void>;
   onRejectJob?: (jobId: string, reason: string) => Promise<void>;
   onUpdateJobStatus?: (jobId: string, status: JobStatus, extra?: Record<string, unknown>) => Promise<void>;
   onSendUrgentReminder?: (jobId: string) => Promise<void>;
@@ -166,7 +190,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   onUserUpdated,
   onOpenCreateJobCard,
   onOpenJobChat,
+  onManageGroup,
   onTickFinished,
+  onSubmitCompletion,
+  onReviewJob,
   onRejectJob,
   onUpdateJobStatus,
   onSendUrgentReminder,
@@ -182,6 +209,16 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const [editDraft, setEditDraft] = useState('');
   const [uploadProgress, setUploadProgress] = useState<{ label: string; pct: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Presence & group participants & read receipts inspector
+  const [onlineIds, setOnlineIds] = useState<Set<string>>(() => realtimeClient.getOnlineUserIds());
+  const [receptionOnline, setReceptionOnline] = useState<boolean>(false);
+  const [participants, setParticipants] = useState<ParticipantItem[]>([]);
+  const [showParticipants, setShowParticipants] = useState(false);
+  const [receiptModalMsg, setReceiptModalMsg] = useState<{
+    messageId: string;
+    receipts: MessageReadReceiptItem[];
+  } | null>(null);
 
   // Voice note recording state
   const [isRecording, setIsRecording] = useState(false);
@@ -206,6 +243,16 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const isStaff = user.role !== 'client';
 
   useEffect(() => {
+    const unsubPresence = realtimeClient.subscribePresence((ids) => setOnlineIds(ids));
+    if (!isStaff) {
+      apiRequest<{ receptionOnline?: boolean }>('/api/presence')
+        .then((res) => setReceptionOnline(Boolean(res.receptionOnline)))
+        .catch(() => {});
+    }
+    return unsubPresence;
+  }, [isStaff]);
+
+  useEffect(() => {
     if (user.theme_preference) {
       setIsDark(user.theme_preference === 'dark');
     } else {
@@ -220,8 +267,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   useEffect(() => {
     setSummaryData(null);
     setSummaryError(null);
+    setShowParticipants(false);
+    setReceiptModalMsg(null);
     if (!chat) {
       setMessages([]);
+      setParticipants([]);
       return;
     }
     setLoading(true);
@@ -235,10 +285,23 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       })
       .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load chat.'))
       .finally(() => setLoading(false));
-  }, [chat?.id]);
+
+    if (chat.chat_type === 'workmate' && isStaff) {
+      apiRequest<{ participants: ParticipantItem[] }>(`/api/chats/${chat.id}/participants`)
+        .then((res) => setParticipants(res.participants || []))
+        .catch(() => setParticipants([]));
+    } else {
+      setParticipants([]);
+    }
+  }, [chat?.id, isStaff]);
 
   useEffect(() => {
     const unsub = realtimeClient.subscribe((evt) => {
+      if (!isStaff && evt.type === 'presence:update') {
+        apiRequest<{ receptionOnline?: boolean }>('/api/presence')
+          .then((res) => setReceptionOnline(Boolean(res.receptionOnline)))
+          .catch(() => {});
+      }
       if (!chat || evt.chatId !== chat.id) return;
 
       if (evt.type === 'message:new' && evt.message) {
@@ -250,7 +313,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       } else if (evt.type === 'chat:read') {
         const readerId = String(evt.readerId || '');
         const readAt = Number(evt.readAt || Date.now());
-        if (readerId && readerId !== user.id) {
+        if (evt.isGroupChat) {
+          apiRequest<{ messages: ChatMessage[] }>(`/api/chats/${chat.id}/messages`)
+            .then((res) => setMessages(res.messages))
+            .catch(() => {});
+        } else if (readerId && readerId !== user.id) {
           setMessages((prev) =>
             prev.map((m) => (m.sender_id === user.id && !m.read_at ? { ...m, read_at: readAt } : m))
           );
@@ -273,7 +340,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       }
     });
     return unsub;
-  }, [chat?.id, user.id]);
+  }, [chat?.id, user.id, isStaff]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -548,9 +615,27 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
   const token = getAuthToken();
 
+  const openReceiptInspector = async (messageId: string) => {
+    try {
+      const res = await apiRequest<{ receipts: MessageReadReceiptItem[] }>(`/api/messages/${messageId}/receipts`);
+      setReceiptModalMsg({ messageId, receipts: res.receipts || [] });
+    } catch {
+      // ignore if unauthorized
+    }
+  };
+
+  const peerOnline =
+    chat.chat_type === 'client_reception'
+      ? isStaff
+        ? chat.client_id
+          ? onlineIds.has(chat.client_id)
+          : false
+        : receptionOnline
+      : participants.some((p) => p.id !== user.id && (onlineIds.has(p.id) || p.is_online));
+
   return (
     <div
-      className={`flex h-[680px] max-h-[80vh] flex-col overflow-hidden rounded-2xl border shadow-sm transition-colors duration-200 ${
+      className={`relative flex h-[680px] max-h-[80vh] flex-col overflow-hidden rounded-2xl border shadow-sm transition-colors duration-200 ${
         isDark ? 'border-white/10 bg-[#12151C] text-stone-100' : 'border-stone-200 bg-white text-[#111315]'
       }`}
     >
@@ -561,21 +646,62 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         }`}
       >
         <div className="min-w-0">
-          <h3 className={`font-display text-sm font-semibold truncate ${isDark ? 'text-white' : 'text-[#111315]'}`}>
-            {chat.title}
-          </h3>
+          <div className="flex items-center gap-2">
+            <span
+              className={`h-2.5 w-2.5 rounded-full shrink-0 ${peerOnline ? 'bg-emerald-400' : 'bg-stone-500'}`}
+              title={peerOnline ? 'Online now' : 'Offline'}
+            />
+            <h3 className={`font-display text-sm font-semibold truncate ${isDark ? 'text-white' : 'text-[#111315]'}`}>
+              {chat.title}
+            </h3>
+          </div>
           <p className={`text-xs ${isDark ? 'text-stone-400' : 'text-stone-500'}`}>
             {chat.is_private_job === 1
               ? 'Private Employee Job Chat'
               : chat.chat_type === 'workmate'
-              ? 'Internal Workmate Channel'
+              ? `Workmates Channel · ${participants.length > 0 ? `${participants.length} members` : 'Team Hub'}`
               : chat.is_walkin
               ? 'Walk-In Client Thread'
+              : peerOnline
+              ? 'Online now · Client & Reception Direct Chat'
               : 'Client & Reception Direct Chat'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {chat.chat_type === 'workmate' && isStaff && participants.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowParticipants((v) => !v)}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium cursor-pointer ${
+                isDark
+                  ? 'border-white/15 bg-white/[0.05] text-stone-200 hover:bg-white/10'
+                  : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5 text-emerald-400" />
+              <span>{participants.filter((p) => onlineIds.has(p.id) || p.is_online).length}/{participants.length}</span>
+            </button>
+          )}
+
+          {user.role === 'manager' &&
+            chat.chat_type === 'workmate' &&
+            chat.is_private_job !== 1 &&
+            onManageGroup && (
+              <button
+                type="button"
+                onClick={() => onManageGroup(chat)}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium cursor-pointer ${
+                  isDark
+                    ? 'border-white/15 bg-white/[0.05] text-stone-200 hover:bg-white/10'
+                    : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-100'
+                }`}
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Manage Group</span>
+              </button>
+            )}
+
           {/* Light / Dark Chat Mode Toggle */}
           <button
             type="button"
@@ -660,6 +786,39 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* Workmates Participants Drawer */}
+      {showParticipants && participants.length > 0 && (
+        <div
+          className={`border-b px-4 py-3 text-xs ${
+            isDark ? 'border-white/10 bg-[#141720] text-stone-200' : 'border-stone-200 bg-stone-50 text-[#111315]'
+          }`}
+        >
+          <div className="flex items-center justify-between mb-2">
+            <span className="font-semibold">Channel Participants ({participants.length})</span>
+            <button type="button" onClick={() => setShowParticipants(false)} className="opacity-70 hover:opacity-100 cursor-pointer">
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {participants.map((p) => {
+              const live = onlineIds.has(p.id) || !!p.is_online;
+              return (
+                <div
+                  key={p.id}
+                  className={`inline-flex items-center gap-2 rounded-lg border px-2.5 py-1 ${
+                    isDark ? 'border-white/10 bg-white/[0.04]' : 'border-stone-200 bg-white'
+                  }`}
+                >
+                  <span className={`h-2 w-2 rounded-full ${live ? 'bg-emerald-400' : 'bg-stone-500'}`} />
+                  <span className="font-medium">{p.name}</span>
+                  <span className="text-[10px] opacity-70">{p.worker_category_name || p.role}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Staff-Only AI Conversation Summary Panel */}
       {isStaff && (summaryData || summaryError) && (
@@ -846,6 +1005,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                   viewerRole={user.role}
                   darkMode={isDark}
                   onTickFinished={onTickFinished}
+                  onSubmitCompletion={onSubmitCompletion}
+                  onReviewJob={onReviewJob}
                   onReject={onRejectJob}
                   onUpdateStatus={onUpdateJobStatus}
                   onSendUrgentReminder={onSendUrgentReminder}
@@ -876,7 +1037,15 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                     {msg.edited_at ? ' · Edited' : ''}
                     {isMine && (
                       <span
-                        title={msg.read_at ? 'Read' : msg.delivered_at ? 'Delivered' : 'Sent'}
+                        title={
+                          msg.receipt_summary
+                            ? `Seen by ${msg.receipt_summary.read_count}/${msg.receipt_summary.total_recipients}`
+                            : msg.read_at
+                            ? 'Read'
+                            : msg.delivered_at
+                            ? 'Delivered'
+                            : 'Sent'
+                        }
                         className="inline-flex items-center ml-0.5"
                       >
                         {msg.read_at ? (
@@ -887,6 +1056,19 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                           <Check className="h-3.5 w-3.5 opacity-60" />
                         )}
                       </span>
+                    )}
+                    {isStaff && msg.receipt_summary && msg.receipt_summary.total_recipients > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => openReceiptInspector(msg.id)}
+                        className="ml-1 inline-flex items-center gap-0.5 rounded bg-black/20 px-1.5 py-0.5 text-[10px] hover:bg-black/35 cursor-pointer"
+                        title="View detailed per-member read receipts"
+                      >
+                        <Eye className="h-2.5 w-2.5" />
+                        <span>
+                          {msg.receipt_summary.read_count}/{msg.receipt_summary.total_recipients}
+                        </span>
+                      </button>
                     )}
                   </span>
                 </div>
@@ -1215,6 +1397,58 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           <span className="hidden sm:inline">Send</span>
         </button>
       </form>
+
+      {/* Read Receipts Inspector Modal for Workmate Group Messages */}
+      {receiptModalMsg && (
+        <div
+          className="absolute inset-0 z-30 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          onClick={() => setReceiptModalMsg(null)}
+        >
+          <div
+            className={`w-full max-w-sm rounded-2xl border p-4 shadow-2xl ${
+              isDark ? 'border-white/10 bg-[#141720] text-white' : 'border-stone-200 bg-white text-[#111315]'
+            }`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
+              <h4 className="font-display text-sm font-semibold">Message Read Receipts</h4>
+              <button type="button" onClick={() => setReceiptModalMsg(null)} className="cursor-pointer opacity-70 hover:opacity-100">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-3 max-h-60 space-y-2 overflow-y-auto text-xs">
+              {receiptModalMsg.receipts.length === 0 ? (
+                <p className="opacity-70">No recipient receipt data yet.</p>
+              ) : (
+                receiptModalMsg.receipts.map((r) => (
+                  <div
+                    key={r.user_id}
+                    className={`flex items-center justify-between rounded-lg border px-2.5 py-2 ${
+                      isDark ? 'border-white/10 bg-white/[0.03]' : 'border-stone-200 bg-stone-50'
+                    }`}
+                  >
+                    <div>
+                      <p className="font-medium">{r.user_name}</p>
+                      <p className="text-[10px] opacity-65 capitalize">{r.user_role}</p>
+                    </div>
+                    <div className="text-right font-mono text-[10px]">
+                      {r.read_at ? (
+                        <span className="text-emerald-400 font-semibold">
+                          ✓✓ Read {new Date(r.read_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        </span>
+                      ) : r.delivered_at ? (
+                        <span className="opacity-75">✓✓ Delivered</span>
+                      ) : (
+                        <span className="opacity-50">Pending</span>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

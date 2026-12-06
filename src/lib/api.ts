@@ -42,15 +42,17 @@ export async function apiRequest<T = unknown>(
  * Chunked file upload supporting up to 2 GB video files and batch uploads (up to 100 images).
  */
 export async function uploadFileChunked(
-  chatId: string,
+  chatId: string | null,
   file: File,
-  attachmentKind: 'general' | 'payment_proof' | 'design_proof' | 'final_delivery' | 'voice_note',
+  attachmentKind: 'general' | 'payment_proof' | 'design_proof' | 'final_delivery' | 'voice_note' | 'field_work',
   onProgress?: (percent: number) => void
 ): Promise<AttachmentItem & { download_url: string }> {
+  const isFieldScope = attachmentKind === 'field_work' || chatId === null;
   const initRes = await apiRequest<{ uploadId: string; maxChunkBytes: number }>('/api/uploads/init', {
     method: 'POST',
     body: JSON.stringify({
-      chatId,
+      chatId: isFieldScope ? null : chatId,
+      scope: isFieldScope ? 'field_work' : 'chat',
       fileName: file.name,
       mimeType: file.type || 'application/octet-stream',
       totalSize: file.size,

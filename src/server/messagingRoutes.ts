@@ -6,6 +6,7 @@ import path from 'path';
 import {
   canUserAccessChat,
   hashPassword,
+  recordSecurityEventAndNotifyAdmin,
   requireAuth,
   requireRoles,
   sanitizeJobCardForUser,
@@ -13,7 +14,7 @@ import {
   type AuthedRequest,
 } from './auth.ts';
 import { db, generateId } from './db.ts';
-import { broadcastChatEvent, broadcastToUsers } from './ws.ts';
+import { broadcastChatEvent, broadcastToUsers, getOnlineUserIds, isUserOnline } from './ws.ts';
 
 const PUBLIC_MEDIA_DIR = path.resolve(process.cwd(), 'data', 'public-media');
 
@@ -43,7 +44,394 @@ export function registerMessagingRoutes(app: Express): void {
   fs.mkdirSync(PUBLIC_MEDIA_DIR, { recursive: true });
 
   // ==========================================================================
-  // ACCOUNT PROFILE, PREFERENCES, THEME, AVATAR & PASSWORD
+  // PRESENCE SNAPSHOT & QUICK MESSAGE RECIPIENT SELECTOR (Change 01 & 03)
+  // ==========================================================================
+
+  app.get('/api/presence', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (user.role === 'client') {
+      const onlineIds = getOnlineUserIds(user.company_id);
+      const hasReceptionOnline = onlineIds.some((uid) => {
+        const row = db.prepare('SELECT role FROM users WHERE id = ?').get(uid) as { role: string } | undefined;
+        return row?.role === 'receptionist' || row?.role === 'manager';
+      });
+      res.json({ onlineUserIds: [], receptionOnline: hasReceptionOnline });
+      return;
+    }
+    res.json({ onlineUserIds: getOnlineUserIds(user.company_id) });
+  });
+
+  app.get('/api/recipients', requireAuth, requireRoles('receptionist', 'manager'), (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const rows = db
+      .prepare(
+        `SELECT u.id, u.name, u.email, u.phone, u.avatar_url, u.role, u.is_available,
+                u.last_seen_at, u.last_login_at, u.created_at,
+                wc.name AS worker_category_name,
+                CASE
+                  WHEN u.role = 'client' THEN (
+                    SELECT c.id FROM chats c
+                    WHERE c.company_id = u.company_id AND c.chat_type = 'client_reception' AND c.client_id = u.id
+                    ORDER BY c.last_message_at DESC LIMIT 1
+                  )
+                  ELSE (
+                    SELECT c.id FROM chats c
+                    JOIN chat_participants cp1 ON cp1.chat_id = c.id AND cp1.user_id = ?
+                    JOIN chat_participants cp2 ON cp2.chat_id = c.id AND cp2.user_id = u.id
+                    WHERE c.company_id = u.company_id AND c.chat_type = 'workmate'
+                      AND COALESCE(c.is_private_job, 0) = 0
+                      AND COALESCE(c.is_default_group, 0) = 0
+                      AND COALESCE(c.is_archived, 0) = 0
+                      AND (SELECT COUNT(*) FROM chat_participants cp3 WHERE cp3.chat_id = c.id) <= 4
+                    ORDER BY c.last_message_at DESC LIMIT 1
+                  )
+                END AS existing_chat_id,
+                COALESCE(
+                  (SELECT MAX(c.last_message_at) FROM chats c WHERE c.client_id = u.id AND c.company_id = u.company_id),
+                  u.last_seen_at,
+                  u.last_login_at,
+                  u.created_at
+                ) AS last_activity_at
+         FROM users u
+         LEFT JOIN worker_categories wc ON wc.id = u.worker_category_id
+         WHERE u.company_id = ? AND u.id != ? AND u.deleted_at IS NULL AND u.is_locked = 0
+         ORDER BY last_activity_at DESC, u.name ASC`
+      )
+      .all(user.id, user.company_id, user.id) as Array<Record<string, unknown> & { id: string }>;
+
+    const recipients = rows.map((r) => ({
+      ...r,
+      is_online: isUserOnline(user.company_id, r.id),
+    }));
+    res.json({ recipients });
+  });
+
+  app.post('/api/chats/open-direct', requireAuth, requireRoles('receptionist', 'manager'), (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const { recipientId } = req.body || {};
+    if (!recipientId) {
+      res.status(400).json({ error: 'Please select a valid recipient.' });
+      return;
+    }
+
+    const target = db
+      .prepare(
+        `SELECT id, company_id, name, role, is_locked, deleted_at
+         FROM users WHERE id = ? AND company_id = ? AND deleted_at IS NULL`
+      )
+      .get(String(recipientId), user.company_id) as
+      | { id: string; company_id: string; name: string; role: string; is_locked: number }
+      | undefined;
+
+    if (!target) {
+      res.status(404).json({ error: 'Selected recipient was not found.' });
+      return;
+    }
+    if (target.id === user.id) {
+      res.status(400).json({ error: 'Select another team member or customer.' });
+      return;
+    }
+
+    const now = Date.now();
+    if (target.role === 'client') {
+      let chat = db
+        .prepare(
+          `SELECT c.*, u.name AS client_name, u.phone AS client_phone, u.email AS client_email, u.avatar_url AS client_avatar_url
+           FROM chats c
+           LEFT JOIN users u ON u.id = c.client_id
+           WHERE c.company_id = ? AND c.chat_type = 'client_reception' AND c.client_id = ?
+           ORDER BY c.last_message_at DESC LIMIT 1`
+        )
+        .get(user.company_id, target.id) as Record<string, unknown> | undefined;
+
+      if (!chat) {
+        const chatId = generateId('cht');
+        db.prepare(`
+          INSERT INTO chats (id, company_id, chat_type, title, client_id, last_message_at, created_at)
+          VALUES (?, ?, 'client_reception', ?, ?, ?, ?)
+        `).run(chatId, user.company_id, `${target.name} — Reception Desk`, target.id, now, now);
+
+        chat = db
+          .prepare(
+            `SELECT c.*, u.name AS client_name, u.phone AS client_phone, u.email AS client_email, u.avatar_url AS client_avatar_url
+             FROM chats c LEFT JOIN users u ON u.id = c.client_id WHERE c.id = ?`
+          )
+          .get(chatId) as Record<string, unknown>;
+
+        const recAndMgr = (
+          db
+            .prepare("SELECT id FROM users WHERE company_id = ? AND role IN ('receptionist','manager') AND deleted_at IS NULL")
+            .all(user.company_id) as { id: string }[]
+        ).map((x) => x.id);
+        broadcastToUsers(user.company_id, [...recAndMgr, target.id], 'chat:created', { chat });
+      }
+      res.json({ chat });
+      return;
+    }
+
+    // Staff-to-staff direct workmate thread (reuses existing direct thread if present)
+    const existingWorkmate = db
+      .prepare(
+        `SELECT c.* FROM chats c
+         JOIN chat_participants cp1 ON cp1.chat_id = c.id AND cp1.user_id = ?
+         JOIN chat_participants cp2 ON cp2.chat_id = c.id AND cp2.user_id = ?
+         WHERE c.company_id = ? AND c.chat_type = 'workmate'
+           AND COALESCE(c.is_private_job, 0) = 0
+           AND COALESCE(c.is_default_group, 0) = 0
+           AND COALESCE(c.is_archived, 0) = 0
+           AND NOT EXISTS (
+             SELECT 1 FROM chat_participants cp3
+             JOIN users u3 ON u3.id = cp3.user_id
+             WHERE cp3.chat_id = c.id AND u3.role = 'worker' AND u3.id NOT IN (?, ?)
+           )
+         ORDER BY c.last_message_at DESC LIMIT 1`
+      )
+      .get(user.id, target.id, user.company_id, user.id, target.id) as Record<string, unknown> | undefined;
+
+    if (existingWorkmate) {
+      res.json({ chat: existingWorkmate });
+      return;
+    }
+
+    const chatId = generateId('cht');
+    const title = `${user.name.split(' ')[0]} & ${target.name.split(' ')[0]}`;
+    const managers = db
+      .prepare("SELECT id FROM users WHERE company_id = ? AND role = 'manager' AND deleted_at IS NULL")
+      .all(user.company_id) as { id: string }[];
+    const participantIds = new Set<string>([user.id, target.id, ...managers.map((m) => m.id)]);
+
+    const tx = db.transaction(() => {
+      db.prepare(`
+        INSERT INTO chats (id, company_id, chat_type, title, is_private_job, created_by_id, last_message_at, created_at)
+        VALUES (?, ?, 'workmate', ?, 0, ?, ?, ?)
+      `).run(chatId, user.company_id, title, user.id, now, now);
+
+      const addP = db.prepare(
+        'INSERT OR IGNORE INTO chat_participants (chat_id, user_id, joined_at, participant_role) VALUES (?, ?, ?, ?)'
+      );
+      for (const pid of participantIds) {
+        addP.run(chatId, pid, now, pid === user.id ? 'admin' : 'member');
+      }
+    });
+    tx();
+
+    const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+    broadcastToUsers(user.company_id, Array.from(participantIds), 'chat:created', { chat });
+    res.json({ chat });
+  });
+
+  // ==========================================================================
+  // WORKMATE GROUP CHAT ADMINISTRATION (Manager-Only Rules - Change 03.1)
+  // ==========================================================================
+
+  app.get('/api/chats/:chatId/participants', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    if (!canUserAccessChat(user, req.params.chatId)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    const chat = db.prepare('SELECT id, is_default_group, chat_type FROM chats WHERE id = ?').get(req.params.chatId) as
+      | { id: string; is_default_group: number; chat_type: string }
+      | undefined;
+    if (!chat || chat.chat_type === 'client_reception') {
+      res.json({ participants: [] });
+      return;
+    }
+    const rows = db
+      .prepare(
+        `SELECT u.id, u.name, u.role, u.avatar_url, wc.name AS worker_category_name, cp.participant_role, cp.joined_at
+         FROM chat_participants cp
+         JOIN users u ON u.id = cp.user_id
+         LEFT JOIN worker_categories wc ON wc.id = u.worker_category_id
+         WHERE cp.chat_id = ? AND u.deleted_at IS NULL
+         ORDER BY u.role ASC, u.name ASC`
+      )
+      .all(req.params.chatId) as Array<Record<string, unknown> & { id: string }>;
+
+    res.json({
+      participants: rows.map((r) => ({ ...r, is_online: isUserOnline(user.company_id, r.id) })),
+    });
+  });
+
+  app.post('/api/manager/groups', requireAuth, requireRoles('manager'), (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const { title, memberIds, setAsDefault, allowWorkerPosts } = req.body || {};
+    const cleanTitle = typeof title === 'string' ? title.trim() : '';
+    if (cleanTitle.length < 2) {
+      res.status(400).json({ error: 'Group name must be at least 2 characters.' });
+      return;
+    }
+
+    const chatId = generateId('grp');
+    const now = Date.now();
+    const isDefault = setAsDefault === true ? 1 : 0;
+    const workerPosts = allowWorkerPosts === false ? 0 : 1;
+
+    const selectedIds = new Set<string>([user.id]);
+    if (isDefault === 1) {
+      const allStaff = db
+        .prepare("SELECT id FROM users WHERE company_id = ? AND role != 'client' AND deleted_at IS NULL")
+        .all(user.company_id) as { id: string }[];
+      for (const s of allStaff) selectedIds.add(s.id);
+    } else if (Array.isArray(memberIds)) {
+      for (const mid of memberIds) {
+        const staff = db
+          .prepare("SELECT id FROM users WHERE id = ? AND company_id = ? AND role != 'client' AND deleted_at IS NULL")
+          .get(String(mid), user.company_id) as { id: string } | undefined;
+        if (staff) selectedIds.add(staff.id);
+      }
+    }
+
+    const tx = db.transaction(() => {
+      if (isDefault === 1) {
+        db.prepare('UPDATE chats SET is_default_group = 0 WHERE company_id = ?').run(user.company_id);
+      }
+      db.prepare(`
+        INSERT INTO chats (
+          id, company_id, chat_type, title, is_private_job, is_default_group,
+          allow_worker_posts, created_by_id, last_message_at, created_at
+        ) VALUES (?, ?, 'workmate', ?, 0, ?, ?, ?, ?, ?)
+      `).run(chatId, user.company_id, cleanTitle, isDefault, workerPosts, user.id, now, now);
+
+      const addP = db.prepare(
+        'INSERT OR IGNORE INTO chat_participants (chat_id, user_id, joined_at, participant_role) VALUES (?, ?, ?, ?)'
+      );
+      for (const pid of selectedIds) {
+        addP.run(chatId, pid, now, pid === user.id ? 'admin' : 'member');
+      }
+
+      db.prepare(`
+        INSERT INTO messages (
+          id, company_id, chat_id, sender_id, sender_name, sender_role, message_type, body, delivered_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'manager', 'system_notice', ?, ?, ?)
+      `).run(
+        generateId('msg'),
+        user.company_id,
+        chatId,
+        user.id,
+        user.name,
+        `Group "${cleanTitle}" created by ${user.name}.${isDefault ? ' Designated as default team hub.' : ''}`,
+        now,
+        now
+      );
+    });
+
+    tx();
+    const chat = db.prepare('SELECT * FROM chats WHERE id = ?').get(chatId);
+    broadcastToUsers(user.company_id, Array.from(selectedIds), 'chat:created', { chat });
+    res.json({ chat });
+  });
+
+  app.patch('/api/manager/groups/:chatId', requireAuth, requireRoles('manager'), (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const existing = db
+      .prepare("SELECT * FROM chats WHERE id = ? AND company_id = ? AND chat_type = 'workmate'")
+      .get(req.params.chatId, user.company_id) as
+      | { id: string; title: string; is_default_group: number; is_archived: number; allow_worker_posts: number }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Workmate group chat not found.' });
+      return;
+    }
+
+    const { title, memberIds, setAsDefault, isArchived, allowWorkerPosts } = req.body || {};
+    const now = Date.now();
+
+    if (isArchived === true && existing.is_default_group === 1) {
+      const otherDefault = db
+        .prepare("SELECT id FROM chats WHERE company_id = ? AND id != ? AND is_default_group = 1 AND is_archived = 0")
+        .get(user.company_id, existing.id);
+      if (!otherDefault) {
+        res.status(400).json({ error: 'Designate another active group as the default team hub before archiving this one.' });
+        return;
+      }
+    }
+
+    const tx = db.transaction(() => {
+      if (setAsDefault === true) {
+        db.prepare('UPDATE chats SET is_default_group = 0 WHERE company_id = ?').run(user.company_id);
+      }
+
+      db.prepare(`
+        UPDATE chats SET
+          title = COALESCE(?, title),
+          is_default_group = COALESCE(?, is_default_group),
+          is_archived = COALESCE(?, is_archived),
+          archived_at = CASE WHEN ? = 1 THEN ? WHEN ? = 0 THEN NULL ELSE archived_at END,
+          allow_worker_posts = COALESCE(?, allow_worker_posts)
+        WHERE id = ?
+      `).run(
+        typeof title === 'string' && title.trim().length >= 2 ? title.trim() : null,
+        setAsDefault === true ? 1 : setAsDefault === false ? 0 : null,
+        typeof isArchived === 'boolean' ? (isArchived ? 1 : 0) : null,
+        isArchived === true ? 1 : 0,
+        now,
+        isArchived === false ? 0 : 1,
+        typeof allowWorkerPosts === 'boolean' ? (allowWorkerPosts ? 1 : 0) : null,
+        existing.id
+      );
+
+      if (Array.isArray(memberIds)) {
+        const cleanSet = new Set<string>([user.id]);
+        for (const mid of memberIds) {
+          const valid = db
+            .prepare("SELECT id FROM users WHERE id = ? AND company_id = ? AND role != 'client' AND deleted_at IS NULL")
+            .get(String(mid), user.company_id) as { id: string } | undefined;
+          if (valid) cleanSet.add(valid.id);
+        }
+        db.prepare('DELETE FROM chat_participants WHERE chat_id = ?').run(existing.id);
+        const addP = db.prepare(
+          'INSERT OR IGNORE INTO chat_participants (chat_id, user_id, joined_at, participant_role) VALUES (?, ?, ?, ?)'
+        );
+        for (const pid of cleanSet) {
+          addP.run(existing.id, pid, now, pid === user.id ? 'admin' : 'member');
+        }
+      }
+    });
+
+    tx();
+    const updated = db.prepare('SELECT * FROM chats WHERE id = ?').get(existing.id);
+    const staffIds = (
+      db.prepare("SELECT id FROM users WHERE company_id = ? AND role != 'client' AND deleted_at IS NULL").all(user.company_id) as {
+        id: string;
+      }[]
+    ).map((x) => x.id);
+    broadcastToUsers(user.company_id, staffIds, 'chat:updated', { chat: updated });
+    res.json({ chat: updated });
+  });
+
+  app.delete('/api/manager/groups/:chatId', requireAuth, requireRoles('manager'), (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const existing = db
+      .prepare("SELECT id, is_default_group, is_private_job FROM chats WHERE id = ? AND company_id = ? AND chat_type = 'workmate'")
+      .get(req.params.chatId, user.company_id) as
+      | { id: string; is_default_group: number; is_private_job: number }
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'Group chat not found.' });
+      return;
+    }
+    if (existing.is_default_group === 1) {
+      res.status(400).json({ error: 'Designate a replacement default group chat before archiving this team hub.' });
+      return;
+    }
+
+    const now = Date.now();
+    // Preserve full message & audit history by archiving rather than wiping audit logs
+    db.prepare('UPDATE chats SET is_archived = 1, archived_at = ? WHERE id = ?').run(now, existing.id);
+    const staffIds = (
+      db.prepare("SELECT id FROM users WHERE company_id = ? AND role != 'client' AND deleted_at IS NULL").all(user.company_id) as {
+        id: string;
+      }[]
+    ).map((x) => x.id);
+    broadcastToUsers(user.company_id, staffIds, 'chat:archived', { chatId: existing.id });
+    res.json({ ok: true, archivedAt: now });
+  });
+
+  // ==========================================================================
+  // ACCOUNT PROFILE, PREFERENCES, THEME, AVATAR & PASSWORD (With Admin Alerts)
   // ==========================================================================
 
   app.get('/api/account/profile', requireAuth, (req: AuthedRequest, res) => {
@@ -123,7 +511,26 @@ export function registerMessagingRoutes(app: Express): void {
          LEFT JOIN worker_categories wc ON wc.id = u.worker_category_id
          WHERE u.id = ?`
       )
-      .get(user.id);
+      .get(user.id) as Record<string, unknown>;
+
+    // Notify Admin if core identity fields (name, email, phone) changed
+    const changedFields: string[] = [];
+    if (cleanName && cleanName !== user.name) changedFields.push(`name (${user.name} -> ${cleanName})`);
+    if (cleanEmail && cleanEmail !== user.email) changedFields.push(`email (${user.email || 'none'} -> ${cleanEmail})`);
+    if (phone !== undefined && (String(phone).trim() || null) !== (user.phone || null)) changedFields.push('phone');
+
+    if (changedFields.length > 0) {
+      recordSecurityEventAndNotifyAdmin({
+        companyId: user.company_id,
+        actorId: user.id,
+        targetUserId: user.id,
+        eventType: 'profile_updated',
+        title: `Profile Updated: ${updated.name}`,
+        summary: `${updated.name} (${user.role}) updated ${changedFields.join(', ')}.`,
+        details: { changedFields },
+        req,
+      });
+    }
 
     res.json({ user: updated });
   });
@@ -204,7 +611,6 @@ export function registerMessagingRoutes(app: Express): void {
       return;
     }
 
-    // Require current password verification whenever the user already has a password hash
     if (row.password_hash) {
       if (!currentPassword || !verifyPassword(String(currentPassword), row.password_hash)) {
         res.status(403).json({ error: 'Current password is incorrect.' });
@@ -216,6 +622,17 @@ export function registerMessagingRoutes(app: Express): void {
       hashPassword(String(newPassword)),
       user.id
     );
+
+    recordSecurityEventAndNotifyAdmin({
+      companyId: user.company_id,
+      actorId: user.id,
+      targetUserId: user.id,
+      eventType: 'password_changed',
+      title: `Password Changed: ${user.name}`,
+      summary: `${user.name} (${user.role}) updated their account password.`,
+      req,
+    });
+
     res.json({ ok: true, message: 'Password updated successfully.' });
   });
 
@@ -236,8 +653,7 @@ export function registerMessagingRoutes(app: Express): void {
       .get(user.company_id, user.id) as { cnt: number };
     const isFirstTimeClient = priorChatsCount.cnt === 0;
 
-    // Look for an existing open direct inquiry chat (without a catalog item) first
-    let chat = db
+    const chat = db
       .prepare(
         `SELECT * FROM chats
          WHERE company_id = ? AND client_id = ? AND chat_type = 'client_reception' AND catalog_item_id IS NULL
@@ -349,7 +765,7 @@ export function registerMessagingRoutes(app: Express): void {
   });
 
   // ==========================================================================
-  // MESSAGE DELIVERY & READ RECEIPTS
+  // MESSAGE DELIVERY & PER-USER / GROUP READ RECEIPTS (Change 03.3)
   // ==========================================================================
 
   app.post('/api/chats/:chatId/read', requireAuth, (req: AuthedRequest, res) => {
@@ -361,25 +777,140 @@ export function registerMessagingRoutes(app: Express): void {
       return;
     }
 
-    const now = Date.now();
-    const info = db
-      .prepare(
-        `UPDATE messages
-         SET read_at = ?, delivered_at = COALESCE(delivered_at, created_at)
-         WHERE chat_id = ? AND deleted_at IS NULL
-           AND (sender_id IS NULL OR sender_id != ?)
-           AND read_at IS NULL`
-      )
-      .run(now, chatId, user.id);
+    const chat = db
+      .prepare('SELECT id, chat_type, is_private_job, is_default_group FROM chats WHERE id = ?')
+      .get(chatId) as { id: string; chat_type: string; is_private_job: number; is_default_group: number } | undefined;
+    if (!chat) {
+      res.status(404).json({ error: 'Chat not found.' });
+      return;
+    }
 
-    if (info.changes > 0) {
+    const now = Date.now();
+    const unreadMsgs = db
+      .prepare(
+        `SELECT id, sender_id, created_at
+         FROM messages
+         WHERE chat_id = ? AND deleted_at IS NULL AND (sender_id IS NULL OR sender_id != ?)`
+      )
+      .all(chatId, user.id) as Array<{ id: string; sender_id: string | null; created_at: number }>;
+
+    const isGroupChat =
+      chat.chat_type === 'workmate' &&
+      chat.is_private_job !== 1 &&
+      (chat.is_default_group === 1 ||
+        (
+          db.prepare('SELECT COUNT(*) AS cnt FROM chat_participants WHERE chat_id = ?').get(chatId) as {
+            cnt: number;
+          }
+        ).cnt > 2);
+
+    const activeParticipantIds = isGroupChat
+      ? (
+          db
+            .prepare(
+              `SELECT cp.user_id FROM chat_participants cp
+               JOIN users u ON u.id = cp.user_id
+               WHERE cp.chat_id = ? AND u.deleted_at IS NULL AND u.is_locked = 0`
+            )
+            .all(chatId) as { user_id: string }[]
+        ).map((x) => x.user_id)
+      : [];
+
+    let updatedCount = 0;
+    const fullyReadIds: string[] = [];
+
+    const tx = db.transaction(() => {
+      const upsertReceipt = db.prepare(`
+        INSERT INTO message_read_receipts (message_id, user_id, delivered_at, read_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(message_id, user_id) DO UPDATE SET
+          delivered_at = COALESCE(message_read_receipts.delivered_at, excluded.delivered_at),
+          read_at = COALESCE(message_read_receipts.read_at, excluded.read_at)
+      `);
+
+      for (const m of unreadMsgs) {
+        const existingReceipt = db
+          .prepare('SELECT read_at FROM message_read_receipts WHERE message_id = ? AND user_id = ?')
+          .get(m.id, user.id) as { read_at: number | null } | undefined;
+
+        if (!existingReceipt || !existingReceipt.read_at) {
+          updatedCount++;
+        }
+        upsertReceipt.run(m.id, user.id, m.created_at, now);
+
+        if (!isGroupChat) {
+          db.prepare(
+            'UPDATE messages SET read_at = COALESCE(read_at, ?), delivered_at = COALESCE(delivered_at, created_at) WHERE id = ?'
+          ).run(now, m.id);
+          fullyReadIds.push(m.id);
+        } else {
+          // For group chats, mark scalar messages.read_at ONLY when every active group recipient (excluding sender) has read
+          const otherRecipients = activeParticipantIds.filter((pid) => pid !== m.sender_id);
+          if (otherRecipients.length > 0) {
+            const readCountRow = db
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM message_read_receipts
+                 WHERE message_id = ? AND read_at IS NOT NULL AND user_id != COALESCE(?, '')`
+              )
+              .get(m.id, m.sender_id || '') as { cnt: number };
+            if (readCountRow.cnt >= otherRecipients.length) {
+              db.prepare('UPDATE messages SET read_at = COALESCE(read_at, ?) WHERE id = ?').run(now, m.id);
+              fullyReadIds.push(m.id);
+            }
+          }
+        }
+      }
+    });
+
+    tx();
+
+    if (updatedCount > 0 || fullyReadIds.length > 0) {
       broadcastChatEvent(user.company_id, chatId, 'chat:read', {
         readerId: user.id,
+        readerName: user.name,
         readAt: now,
+        isGroupChat,
+        fullyReadMessageIds: fullyReadIds,
       });
     }
 
-    res.json({ ok: true, updated: info.changes, readAt: now });
+    res.json({ ok: true, updated: updatedCount, readAt: now, fullyReadMessageIds: fullyReadIds });
+  });
+
+  app.get('/api/messages/:messageId/receipts', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const msg = db
+      .prepare('SELECT id, chat_id, sender_id, company_id FROM messages WHERE id = ? AND company_id = ? AND deleted_at IS NULL')
+      .get(req.params.messageId, user.company_id) as
+      | { id: string; chat_id: string; sender_id: string | null; company_id: string }
+      | undefined;
+
+    if (!msg) {
+      res.status(404).json({ error: 'Message not found.' });
+      return;
+    }
+    if (!canUserAccessChat(user, msg.chat_id)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+    if (user.role === 'client') {
+      res.json({ receipts: [] });
+      return;
+    }
+
+    const receipts = db
+      .prepare(
+        `SELECT u.id AS user_id, u.name AS user_name, u.role AS user_role, u.avatar_url,
+                r.delivered_at, r.read_at
+         FROM chat_participants cp
+         JOIN users u ON u.id = cp.user_id
+         LEFT JOIN message_read_receipts r ON r.message_id = ? AND r.user_id = u.id
+         WHERE cp.chat_id = ? AND u.deleted_at IS NULL AND u.id != COALESCE(?, '')
+         ORDER BY r.read_at DESC NULLS LAST, u.name ASC`
+      )
+      .all(msg.id, msg.chat_id, msg.sender_id || '');
+
+    res.json({ receipts });
   });
 
   // ==========================================================================

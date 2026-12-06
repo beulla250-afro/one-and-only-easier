@@ -334,31 +334,211 @@ export function initializeDatabase(): void {
   addColumnSafe("ALTER TABLE companies ADD COLUMN design_cover_url TEXT DEFAULT '/src/assets/images/service_graphic_branding_1796496175519.jpg'");
   addColumnSafe("ALTER TABLE companies ADD COLUMN cinema_cover_url TEXT DEFAULT '/src/assets/images/service_event_photography_1796496175557.jpg'");
   addColumnSafe('ALTER TABLE companies ADD COLUMN strict_login_only INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe('ALTER TABLE companies ADD COLUMN website_config_json TEXT');
 
-  // Client & staff profile/preference fields
+  // Client & staff profile/preference + security tracking fields
   addColumnSafe('ALTER TABLE users ADD COLUMN avatar_url TEXT');
   addColumnSafe("ALTER TABLE users ADD COLUMN preferred_language TEXT DEFAULT 'en'");
   addColumnSafe("ALTER TABLE users ADD COLUMN theme_preference TEXT DEFAULT 'dark'");
   addColumnSafe('ALTER TABLE users ADD COLUMN notify_email INTEGER NOT NULL DEFAULT 1');
   addColumnSafe('ALTER TABLE users ADD COLUMN notify_sound INTEGER NOT NULL DEFAULT 1');
   addColumnSafe('ALTER TABLE users ADD COLUMN notify_job_updates INTEGER NOT NULL DEFAULT 1');
+  addColumnSafe('ALTER TABLE users ADD COLUMN last_seen_at INTEGER');
+  addColumnSafe('ALTER TABLE users ADD COLUMN last_login_at INTEGER');
+  addColumnSafe('ALTER TABLE users ADD COLUMN last_failed_login_at INTEGER');
+  addColumnSafe('ALTER TABLE users ADD COLUMN failed_login_count INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe('ALTER TABLE users ADD COLUMN created_by_id TEXT');
+  addColumnSafe('ALTER TABLE users ADD COLUMN approved_by_id TEXT');
 
-  // Private job chat scoping fields
+  // Session metadata
+  addColumnSafe('ALTER TABLE sessions ADD COLUMN device_info TEXT');
+  addColumnSafe('ALTER TABLE sessions ADD COLUMN ip_address TEXT');
+  addColumnSafe('ALTER TABLE sessions ADD COLUMN user_agent TEXT');
+  addColumnSafe('ALTER TABLE sessions ADD COLUMN last_active_at INTEGER');
+
+  // Private job chat & team group scoping fields
   addColumnSafe('ALTER TABLE chats ADD COLUMN job_card_id TEXT');
   addColumnSafe('ALTER TABLE chats ADD COLUMN is_private_job INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe('ALTER TABLE chats ADD COLUMN is_default_group INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe('ALTER TABLE chats ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0');
+  addColumnSafe('ALTER TABLE chats ADD COLUMN archived_at INTEGER');
+  addColumnSafe('ALTER TABLE chats ADD COLUMN created_by_id TEXT');
+  addColumnSafe('ALTER TABLE chats ADD COLUMN allow_worker_posts INTEGER NOT NULL DEFAULT 1');
+  addColumnSafe("ALTER TABLE chat_participants ADD COLUMN participant_role TEXT NOT NULL DEFAULT 'member'");
 
   // Voice note duration & message delivery/read timestamps
   addColumnSafe('ALTER TABLE messages ADD COLUMN audio_duration_sec REAL');
   addColumnSafe('ALTER TABLE messages ADD COLUMN delivered_at INTEGER');
   addColumnSafe('ALTER TABLE messages ADD COLUMN read_at INTEGER');
 
+  // Job card requirements, priority, deadline, completion & review fields
+  addColumnSafe('ALTER TABLE job_cards ADD COLUMN service_item_id TEXT');
+  addColumnSafe('ALTER TABLE job_cards ADD COLUMN requirements TEXT');
+  addColumnSafe('ALTER TABLE job_cards ADD COLUMN quantity_spec TEXT');
+  addColumnSafe("ALTER TABLE job_cards ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'");
+  addColumnSafe('ALTER TABLE job_cards ADD COLUMN deadline_date TEXT');
+  addColumnSafe('ALTER TABLE job_cards ADD COLUMN completed_by_id TEXT');
+  addColumnSafe('ALTER TABLE job_cards ADD COLUMN completion_notes TEXT');
+  addColumnSafe("ALTER TABLE job_cards ADD COLUMN completion_attachment_ids_json TEXT DEFAULT '[]'");
+  addColumnSafe('ALTER TABLE job_cards ADD COLUMN reviewed_by_id TEXT');
+  addColumnSafe('ALTER TABLE job_cards ADD COLUMN reviewed_at INTEGER');
+  addColumnSafe("ALTER TABLE job_cards ADD COLUMN review_status TEXT DEFAULT 'none'");
+  addColumnSafe('ALTER TABLE job_cards ADD COLUMN review_notes TEXT');
+
+  // Expanded field work reporting fields (Photographers & Designers)
+  addColumnSafe('ALTER TABLE field_entries ADD COLUMN report_ref TEXT');
+  addColumnSafe("ALTER TABLE field_entries ADD COLUMN department TEXT DEFAULT 'studio'");
+  addColumnSafe('ALTER TABLE field_entries ADD COLUMN work_type TEXT');
+  addColumnSafe('ALTER TABLE field_entries ADD COLUMN start_at TEXT');
+  addColumnSafe('ALTER TABLE field_entries ADD COLUMN end_at TEXT');
+  addColumnSafe('ALTER TABLE field_entries ADD COLUMN duration_minutes INTEGER');
+  addColumnSafe("ALTER TABLE field_entries ADD COLUMN field_status TEXT DEFAULT 'Successfully Completed'");
+  addColumnSafe('ALTER TABLE field_entries ADD COLUMN tasks_performed TEXT');
+  addColumnSafe('ALTER TABLE field_entries ADD COLUMN quantity_spec TEXT');
+  addColumnSafe('ALTER TABLE field_entries ADD COLUMN production_details TEXT');
+  addColumnSafe('ALTER TABLE field_entries ADD COLUMN comments_experience TEXT');
+  addColumnSafe("ALTER TABLE field_entries ADD COLUMN attachment_ids_json TEXT DEFAULT '[]'");
+
+  // Promotion Studio extended fields
+  addColumnSafe('ALTER TABLE promotions ADD COLUMN full_description_en TEXT');
+  addColumnSafe('ALTER TABLE promotions ADD COLUMN full_description_rw TEXT');
+  addColumnSafe("ALTER TABLE promotions ADD COLUMN cta_destination TEXT DEFAULT 'department'");
+  addColumnSafe('ALTER TABLE promotions ADD COLUMN cta_target_value TEXT');
+  addColumnSafe('ALTER TABLE promotions ADD COLUMN starts_at INTEGER');
+  addColumnSafe('ALTER TABLE promotions ADD COLUMN expires_at INTEGER');
+  addColumnSafe('ALTER TABLE promotions ADD COLUMN style_config_json TEXT');
+  addColumnSafe('ALTER TABLE promotions ADD COLUMN animation_config_json TEXT');
+
   db.exec(`
+    CREATE TABLE IF NOT EXISTS message_read_receipts (
+      message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      delivered_at INTEGER,
+      read_at INTEGER,
+      PRIMARY KEY (message_id, user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS studio_transactions (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      tx_ref TEXT NOT NULL,
+      tx_date TEXT NOT NULL,
+      tx_datetime TEXT NOT NULL,
+      client_id TEXT REFERENCES users(id),
+      client_name TEXT NOT NULL,
+      photographer_id TEXT NOT NULL REFERENCES users(id),
+      receptionist_id TEXT NOT NULL REFERENCES users(id),
+      service_type TEXT NOT NULL,
+      photos_captured INTEGER NOT NULL DEFAULT 0,
+      photos_delivered INTEGER NOT NULL DEFAULT 0,
+      agreed_price_rwf INTEGER NOT NULL DEFAULT 0,
+      amount_paid_rwf INTEGER NOT NULL DEFAULT 0,
+      balance_rwf INTEGER NOT NULL DEFAULT 0,
+      payment_method TEXT NOT NULL CHECK (payment_method IN ('cash', 'momo', 'airtel', 'bank')),
+      payment_reference TEXT,
+      notes TEXT,
+      status TEXT NOT NULL DEFAULT 'recorded',
+      is_reversed INTEGER NOT NULL DEFAULT 0,
+      reversed_reason TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER,
+      UNIQUE(company_id, tx_ref)
+    );
+
+    CREATE TABLE IF NOT EXISTS report_correction_logs (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      target_type TEXT NOT NULL CHECK (target_type IN ('studio_transaction', 'daily_report')),
+      target_id TEXT NOT NULL,
+      report_date TEXT NOT NULL,
+      department TEXT NOT NULL,
+      requested_by_id TEXT NOT NULL REFERENCES users(id),
+      authorized_by_id TEXT NOT NULL REFERENCES users(id),
+      reason TEXT NOT NULL,
+      previous_json TEXT NOT NULL,
+      corrected_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS login_activity_logs (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      email TEXT,
+      portal TEXT,
+      auth_method TEXT NOT NULL,
+      success INTEGER NOT NULL,
+      failure_reason TEXT,
+      device_info TEXT,
+      ip_address TEXT,
+      user_agent TEXT,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS security_audit_logs (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      actor_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      target_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      event_type TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      details_json TEXT,
+      ip_address TEXT,
+      device_info TEXT,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS webauthn_credentials (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      credential_id TEXT NOT NULL UNIQUE,
+      public_key TEXT NOT NULL,
+      counter INTEGER NOT NULL DEFAULT 0,
+      transports_json TEXT NOT NULL DEFAULT '[]',
+      device_label TEXT,
+      last_used_at INTEGER,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS webauthn_challenges (
+      id TEXT PRIMARY KEY,
+      user_id TEXT,
+      challenge TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('register', 'login')),
+      expires_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS manager_recovery_codes (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      code_hash TEXT NOT NULL,
+      used_at INTEGER,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS emergency_recovery_tokens (
+      id TEXT PRIMARY KEY,
+      company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE,
+      reason TEXT,
+      expires_at INTEGER NOT NULL,
+      used_at INTEGER,
+      created_at INTEGER NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_chat_participants_user ON chat_participants(user_id);
     CREATE INDEX IF NOT EXISTS idx_chats_job_card ON chats(job_card_id);
     CREATE INDEX IF NOT EXISTS idx_messages_chat_created ON messages(chat_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_receipts_msg ON message_read_receipts(message_id);
+    CREATE INDEX IF NOT EXISTS idx_studio_tx_date ON studio_transactions(company_id, tx_date);
+    CREATE INDEX IF NOT EXISTS idx_login_activity_company ON login_activity_logs(company_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_security_audit_company ON security_audit_logs(company_id, created_at DESC);
   `);
 
-  // One-time safe migration if existing attachments/messages CHECK constraints don't include 'voice_note'
+  // One-time safe migration if existing attachments/messages CHECK constraints don't include 'voice_note' or 'field_work'
   const msgTableSql = db
     .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'")
     .get() as { sql: string } | undefined;
@@ -406,7 +586,7 @@ export function initializeDatabase(): void {
   const attTableSql = db
     .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='attachments'")
     .get() as { sql: string } | undefined;
-  if (attTableSql && !attTableSql.sql.includes('voice_note')) {
+  if (attTableSql && (!attTableSql.sql.includes('voice_note') || !attTableSql.sql.includes('field_work'))) {
     db.pragma('foreign_keys = OFF');
     db.exec(`
       BEGIN TRANSACTION;
@@ -419,7 +599,7 @@ export function initializeDatabase(): void {
         mime_type TEXT NOT NULL,
         size_bytes INTEGER NOT NULL,
         storage_path TEXT NOT NULL,
-        attachment_kind TEXT NOT NULL DEFAULT 'general' CHECK (attachment_kind IN ('general', 'payment_proof', 'design_proof', 'final_delivery', 'voice_note')),
+        attachment_kind TEXT NOT NULL DEFAULT 'general' CHECK (attachment_kind IN ('general', 'payment_proof', 'design_proof', 'final_delivery', 'voice_note', 'field_work')),
         download_token TEXT NOT NULL UNIQUE,
         expires_at INTEGER NOT NULL,
         created_at INTEGER NOT NULL
@@ -439,9 +619,110 @@ export function initializeDatabase(): void {
     db.pragma('foreign_keys = ON');
   }
 
+  const uplTableSql = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='upload_sessions'")
+    .get() as { sql: string } | undefined;
+  if (uplTableSql && uplTableSql.sql.includes('chat_id TEXT NOT NULL')) {
+    db.pragma('foreign_keys = OFF');
+    db.exec(`
+      BEGIN TRANSACTION;
+      CREATE TABLE upload_sessions_v2 (
+        id TEXT PRIMARY KEY,
+        company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        uploader_id TEXT NOT NULL REFERENCES users(id),
+        chat_id TEXT REFERENCES chats(id) ON DELETE CASCADE,
+        original_name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        total_size INTEGER NOT NULL,
+        received_bytes INTEGER NOT NULL DEFAULT 0,
+        temp_path TEXT NOT NULL,
+        attachment_kind TEXT NOT NULL DEFAULT 'general',
+        created_at INTEGER NOT NULL
+      );
+      INSERT INTO upload_sessions_v2 SELECT * FROM upload_sessions;
+      DROP TABLE upload_sessions;
+      ALTER TABLE upload_sessions_v2 RENAME TO upload_sessions;
+      COMMIT;
+    `);
+    db.pragma('foreign_keys = ON');
+  }
+
+  const jobTableSql = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='job_cards'")
+    .get() as { sql: string } | undefined;
+  if (jobTableSql && !jobTableSql.sql.includes('Awaiting Approval')) {
+    db.pragma('foreign_keys = OFF');
+    db.exec(`
+      BEGIN TRANSACTION;
+      CREATE TABLE job_cards_v2 (
+        id TEXT PRIMARY KEY,
+        company_id TEXT NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        job_number TEXT NOT NULL,
+        card_type TEXT NOT NULL CHECK (card_type IN ('design', 'photography', 'custom')),
+        chat_id TEXT REFERENCES chats(id),
+        workmate_chat_id TEXT REFERENCES chats(id),
+        client_id TEXT REFERENCES users(id),
+        client_name TEXT NOT NULL,
+        receptionist_id TEXT NOT NULL REFERENCES users(id),
+        assigned_worker_id TEXT REFERENCES users(id),
+        status TEXT NOT NULL DEFAULT 'Quoted' CHECK (status IN ('Assigned', 'Quoted', 'Paid', 'In progress', 'Rejected', 'Client review', 'Awaiting Approval', 'Needs Corrections', 'Approved', 'Finished', 'Printed', 'Delivered')),
+        rejection_reason TEXT,
+        is_urgent INTEGER NOT NULL DEFAULT 0,
+        job_date TEXT NOT NULL,
+        job_title TEXT NOT NULL,
+        size_spec TEXT,
+        offered_time TEXT,
+        due_time TEXT,
+        description TEXT,
+        photo_count INTEGER,
+        agreed_price_rwf INTEGER NOT NULL DEFAULT 0,
+        amount_paid_rwf INTEGER NOT NULL DEFAULT 0,
+        balance_rwf INTEGER NOT NULL DEFAULT 0,
+        payment_code TEXT,
+        deadline_at INTEGER,
+        finished_at INTEGER,
+        edited_at INTEGER,
+        created_at INTEGER NOT NULL,
+        service_item_id TEXT,
+        requirements TEXT,
+        quantity_spec TEXT,
+        priority TEXT NOT NULL DEFAULT 'normal',
+        deadline_date TEXT,
+        completed_by_id TEXT,
+        completion_notes TEXT,
+        completion_attachment_ids_json TEXT DEFAULT '[]',
+        reviewed_by_id TEXT,
+        reviewed_at INTEGER,
+        review_status TEXT DEFAULT 'none',
+        review_notes TEXT,
+        UNIQUE(company_id, job_number)
+      );
+      INSERT INTO job_cards_v2 (
+        id, company_id, job_number, card_type, chat_id, workmate_chat_id, client_id, client_name,
+        receptionist_id, assigned_worker_id, status, rejection_reason, is_urgent, job_date, job_title,
+        size_spec, offered_time, due_time, description, photo_count, agreed_price_rwf, amount_paid_rwf,
+        balance_rwf, payment_code, deadline_at, finished_at, edited_at, created_at,
+        service_item_id, requirements, quantity_spec, priority, deadline_date, completed_by_id,
+        completion_notes, completion_attachment_ids_json, reviewed_by_id, reviewed_at, review_status, review_notes
+      )
+      SELECT
+        id, company_id, job_number, card_type, chat_id, workmate_chat_id, client_id, client_name,
+        receptionist_id, assigned_worker_id, status, rejection_reason, is_urgent, job_date, job_title,
+        size_spec, offered_time, due_time, description, photo_count, agreed_price_rwf, amount_paid_rwf,
+        balance_rwf, payment_code, deadline_at, finished_at, edited_at, created_at,
+        service_item_id, requirements, quantity_spec, COALESCE(priority, 'normal'), deadline_date, completed_by_id,
+        completion_notes, COALESCE(completion_attachment_ids_json, '[]'), reviewed_by_id, reviewed_at, COALESCE(review_status, 'none'), review_notes
+      FROM job_cards;
+      DROP TABLE job_cards;
+      ALTER TABLE job_cards_v2 RENAME TO job_cards;
+      COMMIT;
+    `);
+    db.pragma('foreign_keys = ON');
+  }
+
   seedCompanyDefaults();
 
-  // Keep company brand name & Nyamasheke/Tyazo location current for seeded studio
+  // Keep company brand name, Nyamasheke/Tyazo location, and default group flag synced
   db.prepare(`
     UPDATE companies
     SET name = CASE WHEN name = 'Imanzi Studio & Print' THEN 'ONE AND ONLY DESIGNERS GROUP LTD' ELSE name END,
@@ -449,6 +730,29 @@ export function initializeDatabase(): void {
         design_cover_url = COALESCE(design_cover_url, '/src/assets/images/service_graphic_branding_1796496175519.jpg'),
         cinema_cover_url = COALESCE(cinema_cover_url, '/src/assets/images/service_event_photography_1796496175557.jpg')
   `).run();
+
+  // Ensure default team hub flag & participants stay synced for all active staff
+  const hasDefaultGroup = db
+    .prepare("SELECT id FROM chats WHERE chat_type = 'workmate' AND is_default_group = 1 AND is_archived = 0 LIMIT 1")
+    .get() as { id: string } | undefined;
+  if (!hasDefaultGroup) {
+    db.prepare("UPDATE chats SET is_default_group = 1 WHERE id = 'chat_workmate_general'").run();
+  }
+  const defaultChats = db
+    .prepare("SELECT id, company_id FROM chats WHERE chat_type = 'workmate' AND is_default_group = 1 AND is_archived = 0")
+    .all() as Array<{ id: string; company_id: string }>;
+  for (const dc of defaultChats) {
+    const staffRows = db
+      .prepare("SELECT id, role FROM users WHERE company_id = ? AND role != 'client' AND deleted_at IS NULL")
+      .all(dc.company_id) as Array<{ id: string; role: string }>;
+    const insertPart = db.prepare(
+      'INSERT OR IGNORE INTO chat_participants (chat_id, user_id, joined_at, participant_role) VALUES (?, ?, ?, ?)'
+    );
+    const now = Date.now();
+    for (const st of staffRows) {
+      insertPart.run(dc.id, st.id, now, st.role === 'manager' ? 'admin' : 'member');
+    }
+  }
 
   seedDefaultPromotions();
 }

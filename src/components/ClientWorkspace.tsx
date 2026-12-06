@@ -7,6 +7,7 @@ import type { ChatThread, CompanyInfo, JobCard, Language, UserProfile } from '..
 import { ChatPanel } from './ChatPanel';
 import { ClientSettingsPanel } from './ClientSettingsPanel';
 import { CompanyLogo } from './CompanyLogo';
+import { UserAccountMenu } from './UserAccountMenu';
 
 interface ClientWorkspaceProps {
   user: UserProfile;
@@ -93,13 +94,6 @@ export const ClientWorkspace: React.FC<ClientWorkspaceProps> = ({
 
   const activeChat = chats.find((c) => c.id === activeChatId) || chats[0] || null;
   const totalUnread = chats.reduce((acc, c) => acc + (c.unread_count || 0), 0);
-  const initials = (user.name || 'CL')
-    .split(' ')
-    .map((p) => p[0])
-    .filter(Boolean)
-    .slice(0, 2)
-    .join('')
-    .toUpperCase();
 
   return (
     <div className="min-h-screen bg-[#FAF9F6] text-[#111315]">
@@ -164,31 +158,14 @@ export const ClientWorkspace: React.FC<ClientWorkspaceProps> = ({
               {lang === 'en' ? 'RW' : 'EN'}
             </button>
 
-            <button
-              type="button"
-              onClick={() => setClientTab('settings')}
-              title={user.name}
-              className="flex items-center gap-2 rounded-full border border-stone-200 bg-stone-50 py-1 pl-1 pr-2.5 hover:bg-stone-100 cursor-pointer"
-            >
-              <div className="flex h-7 w-7 items-center justify-center overflow-hidden rounded-full bg-emerald-100 text-[11px] font-bold text-[#0E5D2D] shrink-0">
-                {user.avatar_url ? (
-                  <img src={user.avatar_url} alt={user.name} className="h-full w-full object-cover" />
-                ) : (
-                  initials
-                )}
-              </div>
-              <span className="hidden md:inline text-xs font-medium text-[#111315] max-w-[120px] truncate">
-                {user.name}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onLogout}
-              className="rounded-lg border border-stone-300 px-3 py-1.5 text-xs font-medium hover:bg-stone-50 cursor-pointer whitespace-nowrap shrink-0"
-            >
-              Log out
-            </button>
+            <UserAccountMenu
+              user={user}
+              lang={lang}
+              darkMode={false}
+              onChangeLang={onChangeLang}
+              onUserUpdated={onUserUpdated}
+              onLogout={onLogout}
+            />
           </div>
         </div>
       </header>

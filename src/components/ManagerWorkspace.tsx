@@ -2,35 +2,42 @@ import React, { useEffect, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
+  BarChart3,
   Bell,
   Briefcase,
   Camera,
+  Eye,
   FileBarChart2,
   Globe,
   Image as ImageIcon,
+  Laptop,
   Lock,
   LogOut,
   MessageSquare,
   Plus,
   Search,
   Settings,
+  Settings2,
   Shield,
-  Sparkles,
-  Trash2,
+  ShieldAlert,
   Unlock,
-  Upload,
+  UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { realtimeClient } from '../lib/ws';
 import type {
+  CatalogItem,
   ChatThread,
   CompanyInfo,
   JobCard,
   JobStatus,
+  Language,
   ManagerOverviewPayload,
   NotificationItem,
   PromotionItem,
+  RecipientOption,
   StaffMember,
   UserProfile,
   WorkerCategory,
@@ -40,12 +47,16 @@ import { CompanyLogo } from './CompanyLogo';
 import { FieldPanel } from './FieldPanel';
 import { JobCardBadge } from './JobCardBadge';
 import { JobCardModal } from './JobCardModal';
+import { ManagerAnalyticsPanel } from './ManagerAnalyticsPanel';
+import { ManagerWebsiteStudio } from './ManagerWebsiteStudio';
 import { PaymentModal } from './PaymentModal';
 import { ReportsPanel } from './ReportsPanel';
+import { UserAccountMenu } from './UserAccountMenu';
 
 interface ManagerWorkspaceProps {
   user: UserProfile;
   company: CompanyInfo | null;
+  catalog?: CatalogItem[];
   onUserUpdated?: (user: UserProfile) => void;
   onCompanyUpdated: (company: CompanyInfo) => void;
   onWebsiteUpdated?: () => void;
@@ -83,9 +94,95 @@ interface SettingsPayload {
   }>;
 }
 
+interface ManagerAccountItem {
+  id: string;
+  name: string;
+  email: string | null;
+  phone: string | null;
+  role: string;
+  auth_provider: string;
+  worker_category_name: string | null;
+  desk_focus: string | null;
+  is_locked: number;
+  is_online: boolean;
+  has_password: number;
+  has_google: number;
+  active_sessions_count: number;
+  total_logins: number;
+  failed_logins: number;
+  last_login_at: number | null;
+  last_seen_at: number | null;
+  created_at: number;
+}
+
+interface AccountActivityPayload {
+  account: ManagerAccountItem;
+  sessions: Array<{
+    id: string;
+    device_info: string | null;
+    ip_address: string | null;
+    last_active_at: number | null;
+    created_at: number;
+  }>;
+  loginLogs: Array<{
+    id: string;
+    portal: string | null;
+    auth_method: string;
+    success: number;
+    failure_reason: string | null;
+    ip_address: string | null;
+    created_at: number;
+  }>;
+  securityLogs: Array<{
+    id: string;
+    event_type: string;
+    title: string;
+    summary: string;
+    actor_name: string | null;
+    created_at: number;
+  }>;
+}
+
+interface SecurityEventsPayload {
+  loginLogs: Array<{
+    id: string;
+    user_name: string | null;
+    user_role: string | null;
+    email: string | null;
+    portal: string | null;
+    auth_method: string;
+    success: number;
+    failure_reason: string | null;
+    ip_address: string | null;
+    created_at: number;
+  }>;
+  securityLogs: Array<{
+    id: string;
+    event_type: string;
+    title: string;
+    summary: string;
+    actor_name: string | null;
+    target_name: string | null;
+    created_at: number;
+  }>;
+}
+
+interface WorkerJobsDrilldownPayload {
+  worker: StaffMember;
+  summary: {
+    total: number;
+    finished: number;
+    inProgress: number;
+    awaitingApproval: number;
+    overdue: number;
+  };
+  jobs: JobCard[];
+}
+
 export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
   user,
   company,
+  catalog = [],
   onUserUpdated,
   onCompanyUpdated,
   onWebsiteUpdated,
@@ -93,13 +190,18 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
   onLogout,
 }) => {
   const [nav, setNav] = useState<
-    'dashboard' | 'reports' | 'chats' | 'jobs' | 'field' | 'staff' | 'website' | 'settings'
+    'dashboard' | 'analytics' | 'website' | 'reports' | 'chats' | 'jobs' | 'field' | 'staff' | 'settings'
   >('dashboard');
-  const [jobFilter, setJobFilter] = useState<'all' | 'pending' | 'approved' | 'rejected' | 'completed'>('all');
+  const [jobFilter, setJobFilter] = useState<
+    'all' | 'pending' | 'awaiting_approval' | 'approved' | 'rejected' | 'completed'
+  >('all');
   const [period, setPeriod] = useState<'1d' | '7d' | '30d' | 'all'>('30d');
   const [watchlistTab, setWatchlistTab] = useState<'reception' | 'workers' | 'logins'>('reception');
   const [searchQuery, setSearchQuery] = useState('');
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [darkMode, setDarkMode] = useState(user.theme_preference !== 'light');
+  const [lang, setLang] = useState<Language>(user.preferred_language || 'en');
+  const [onlineIds, setOnlineIds] = useState<Set<string>>(() => realtimeClient.getOnlineUserIds());
 
   const [overview, setOverview] = useState<ManagerOverviewPayload | null>(null);
   const [chats, setChats] = useState<ChatThread[]>([]);
@@ -115,6 +217,32 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
   const [showNotifDrawer, setShowNotifDrawer] = useState(false);
   const [showJobModal, setShowJobModal] = useState(false);
   const [paymentJob, setPaymentJob] = useState<JobCard | null>(null);
+
+  // Quick Recipient Selector (Direct Chat)
+  const [showRecipientPicker, setShowRecipientPicker] = useState(false);
+  const [recipients, setRecipients] = useState<RecipientOption[]>([]);
+  const [recipientFilter, setRecipientFilter] = useState<'all' | 'client' | 'staff'>('all');
+  const [recipientSearch, setRecipientSearch] = useState('');
+
+  // Create / Manage Team Group Modal
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [editingGroup, setEditingGroup] = useState<ChatThread | null>(null);
+  const [groupTitle, setGroupTitle] = useState('');
+  const [groupMemberIds, setGroupMemberIds] = useState<string[]>([]);
+  const [groupSetDefault, setGroupSetDefault] = useState(false);
+  const [groupAllowWorkers, setGroupAllowWorkers] = useState(true);
+  const [groupMsg, setGroupMsg] = useState<string | null>(null);
+
+  // Worker Drilldown Modal
+  const [drilldownWorker, setDrilldownWorker] = useState<WorkerJobsDrilldownPayload | null>(null);
+
+  // Staff Subtabs: Roster vs Accounts & Sessions vs Security Logs
+  const [staffSubTab, setStaffSubTab] = useState<'roster' | 'accounts' | 'security'>('roster');
+  const [accountsList, setAccountsList] = useState<ManagerAccountItem[]>([]);
+  const [accountSearch, setAccountSearch] = useState('');
+  const [accountRoleFilter, setAccountRoleFilter] = useState('all');
+  const [selectedActivity, setSelectedActivity] = useState<AccountActivityPayload | null>(null);
+  const [securityEvents, setSecurityEvents] = useState<SecurityEventsPayload | null>(null);
 
   // Reception QA review form
   const [reviewRecId, setReviewRecId] = useState('');
@@ -145,20 +273,10 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
   const [cfgPrices, setCfgPrices] = useState<Record<string, string>>({});
   const [settingsSavedMsg, setSettingsSavedMsg] = useState<string | null>(null);
 
-  // Website cover photos & promotions state
-  const [designCoverInput, setDesignCoverInput] = useState('');
-  const [cinemaCoverInput, setCinemaCoverInput] = useState('');
-  const [websiteMsg, setWebsiteMsg] = useState<string | null>(null);
-  const [uploadingImageKey, setUploadingImageKey] = useState<string | null>(null);
-
-  const [promoHeadlineEn, setPromoHeadlineEn] = useState('');
-  const [promoEyebrowEn, setPromoEyebrowEn] = useState('LIMITED SEASON OFFER');
-  const [promoHighlightEn, setPromoHighlightEn] = useState('15% OFF');
-  const [promoAnnouncementEn, setPromoAnnouncementEn] = useState('');
-  const [promoHeadlineRw, setPromoHeadlineRw] = useState('');
-  const [promoAnnouncementRw, setPromoAnnouncementRw] = useState('');
-  const [promoTargetDept, setPromoTargetDept] = useState<'design' | 'studio'>('studio');
-  const [promoImageUrl, setPromoImageUrl] = useState('/src/assets/images/service_portrait_studio_1796496174337.jpg');
+  useEffect(() => {
+    const unsub = realtimeClient.subscribePresence((ids) => setOnlineIds(ids));
+    return unsub;
+  }, []);
 
   const loadAll = async (selectedPeriod = period) => {
     const [ov, ch, jb, wk, ntf, aud, stg, prm] = await Promise.all([
@@ -199,12 +317,6 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
     setCfgEditMinutes(String(stg.company.edit_window_minutes || 60));
     setCfgAiEnabled(stg.company.ai_enabled === 1);
     setCfgStrictLogin(stg.company.strict_login_only === 1);
-    setDesignCoverInput(
-      stg.company.design_cover_url || '/src/assets/images/service_graphic_branding_1796496175519.jpg'
-    );
-    setCinemaCoverInput(
-      stg.company.cinema_cover_url || '/src/assets/images/service_event_photography_1796496175557.jpg'
-    );
     const priceMap: Record<string, string> = {};
     for (const item of stg.catalogPrices) {
       priceMap[item.id] = item.ai_fixed_price_rwf !== null ? String(item.ai_fixed_price_rwf) : '';
@@ -212,9 +324,24 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
     setCfgPrices(priceMap);
   };
 
+  const loadAccountsAndSecurity = async () => {
+    const [accRes, secRes] = await Promise.all([
+      apiRequest<{ accounts: ManagerAccountItem[] }>('/api/manager/accounts'),
+      apiRequest<SecurityEventsPayload>('/api/manager/security-events'),
+    ]);
+    setAccountsList(accRes.accounts || []);
+    setSecurityEvents(secRes);
+  };
+
   useEffect(() => {
     loadAll(period).catch(() => {});
   }, [period]);
+
+  useEffect(() => {
+    if (nav === 'staff') {
+      loadAccountsAndSecurity().catch(() => {});
+    }
+  }, [nav]);
 
   useEffect(() => {
     const unsub = realtimeClient.subscribe((evt) => {
@@ -226,16 +353,141 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
         evt.type === 'report:updated' ||
         evt.type === 'notification:new' ||
         evt.type === 'message:new' ||
-        evt.type === 'chat:read'
+        evt.type === 'chat:read' ||
+        evt.type === 'chat:created' ||
+        evt.type === 'chat:updated' ||
+        evt.type === 'chat:archived'
       ) {
         loadAll(period).catch(() => {});
+        if (nav === 'staff') {
+          loadAccountsAndSecurity().catch(() => {});
+        }
       }
     });
     return unsub;
-  }, [period]);
+  }, [period, nav]);
 
   const firstName = user.name.split(' ')[0];
   const unreadCount = notifications.filter((n) => n.is_read === 0).length;
+
+  const openRecipientPicker = async () => {
+    setShowRecipientPicker(true);
+    try {
+      const res = await apiRequest<{ recipients: RecipientOption[] }>('/api/recipients');
+      setRecipients(res.recipients || []);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleOpenDirectRecipient = async (recId: string) => {
+    const res = await apiRequest<{ chat: ChatThread }>('/api/chats/open-direct', {
+      method: 'POST',
+      body: JSON.stringify({ recipientId: recId }),
+    });
+    setShowRecipientPicker(false);
+    await loadAll();
+    setActiveChatId(res.chat.id);
+    setNav('chats');
+  };
+
+  const openGroupModal = async (existing?: ChatThread | null) => {
+    setGroupMsg(null);
+    if (existing) {
+      setEditingGroup(existing);
+      setGroupTitle(existing.title);
+      setGroupSetDefault(existing.is_default_group === 1);
+      setGroupAllowWorkers(existing.allow_worker_posts !== 0);
+      try {
+        const res = await apiRequest<{ participants: Array<{ id: string }> }>(`/api/chats/${existing.id}/participants`);
+        setGroupMemberIds(res.participants.map((p) => p.id));
+      } catch {
+        setGroupMemberIds([user.id]);
+      }
+    } else {
+      setEditingGroup(null);
+      setGroupTitle('');
+      setGroupMemberIds([user.id]);
+      setGroupSetDefault(false);
+      setGroupAllowWorkers(true);
+    }
+    setGroupModalOpen(true);
+  };
+
+  const handleSaveGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGroupMsg(null);
+    try {
+      if (editingGroup) {
+        await apiRequest(`/api/manager/groups/${editingGroup.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            title: groupTitle.trim(),
+            memberIds: groupMemberIds,
+            setAsDefault: groupSetDefault,
+            allowWorkerPosts: groupAllowWorkers,
+          }),
+        });
+      } else {
+        const res = await apiRequest<{ chat: ChatThread }>('/api/manager/groups', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: groupTitle.trim(),
+            memberIds: groupMemberIds,
+            setAsDefault: groupSetDefault,
+            allowWorkerPosts: groupAllowWorkers,
+          }),
+        });
+        setActiveChatId(res.chat.id);
+      }
+      setGroupModalOpen(false);
+      await loadAll();
+    } catch (err) {
+      setGroupMsg(err instanceof Error ? err.message : 'Failed to save group chat.');
+    }
+  };
+
+  const handleArchiveGroup = async () => {
+    if (!editingGroup) return;
+    setGroupMsg(null);
+    try {
+      await apiRequest(`/api/manager/groups/${editingGroup.id}`, { method: 'DELETE' });
+      setGroupModalOpen(false);
+      setActiveChatId(null);
+      await loadAll();
+    } catch (err) {
+      setGroupMsg(err instanceof Error ? err.message : 'Cannot archive this group.');
+    }
+  };
+
+  const handleInspectWorker = async (workerId: string) => {
+    try {
+      const res = await apiRequest<WorkerJobsDrilldownPayload>(`/api/manager/workers/${workerId}/jobs`);
+      setDrilldownWorker(res);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleInspectAccountActivity = async (userId: string) => {
+    try {
+      const res = await apiRequest<AccountActivityPayload>(`/api/manager/accounts/${userId}/activity`);
+      setSelectedActivity(res);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleAdminRevokeSession = async (sessionId: string) => {
+    if (!selectedActivity) return;
+    try {
+      await apiRequest(`/api/manager/sessions/${sessionId}/revoke`, { method: 'POST' });
+      await handleInspectAccountActivity(selectedActivity.account.id);
+      await loadAccountsAndSecurity();
+    } catch {
+      // ignore
+    }
+  };
 
   const handleCreateCategory = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -275,6 +527,7 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
       setStaffPassword('');
       setStaffFeedback('Staff account created successfully.');
       await loadAll();
+      await loadAccountsAndSecurity();
     } catch (err) {
       setStaffFeedback(err instanceof Error ? err.message : 'Failed to create staff.');
     }
@@ -286,11 +539,13 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
       body: JSON.stringify({ isLocked: member.is_locked === 0 }),
     });
     await loadAll();
+    await loadAccountsAndSecurity();
   };
 
   const handleDeleteStaff = async (member: StaffMember) => {
     await apiRequest(`/api/manager/staff/${member.id}`, { method: 'DELETE' });
     await loadAll();
+    await loadAccountsAndSecurity();
   };
 
   const handleSubmitReview = async (e: React.FormEvent) => {
@@ -334,95 +589,20 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
     await loadAll();
   };
 
-  const handleUploadWebsiteImage = async (file: File, target: 'designCover' | 'cinemaCover' | 'promo') => {
-    setWebsiteMsg(null);
-    setUploadingImageKey(target);
-    try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Failed to read image file.'));
-        reader.readAsDataURL(file);
-      });
-      const res = await apiRequest<{ url: string }>('/api/manager/website/upload-image', {
-        method: 'POST',
-        body: JSON.stringify({
-          fileName: file.name,
-          mimeType: file.type || 'image/jpeg',
-          dataBase64: dataUrl,
-        }),
-      });
-      if (target === 'designCover') setDesignCoverInput(res.url);
-      if (target === 'cinemaCover') setCinemaCoverInput(res.url);
-      if (target === 'promo') setPromoImageUrl(res.url);
-      setWebsiteMsg('Image uploaded cleanly. Save or publish below to apply it to the live website.');
-    } catch (err) {
-      setWebsiteMsg(err instanceof Error ? err.message : 'Image upload failed.');
-    } finally {
-      setUploadingImageKey(null);
-    }
-  };
-
-  const handleSaveCovers = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setWebsiteMsg(null);
-    const res = await apiRequest<{ company: CompanyInfo }>('/api/manager/website/covers', {
-      method: 'PATCH',
-      body: JSON.stringify({
-        designCoverUrl: designCoverInput,
-        cinemaCoverUrl: cinemaCoverInput,
-      }),
-    });
-    onCompanyUpdated(res.company);
-    onWebsiteUpdated?.();
-    setWebsiteMsg('Public website cover photos updated live!');
-    await loadAll();
-  };
-
-  const handleCreatePromo = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setWebsiteMsg(null);
-    await apiRequest('/api/manager/promotions', {
-      method: 'POST',
-      body: JSON.stringify({
-        eyebrowEn: promoEyebrowEn,
-        eyebrowRw: promoEyebrowEn,
-        headlineEn: promoHeadlineEn,
-        headlineRw: promoHeadlineRw || promoHeadlineEn,
-        highlightText: promoHighlightEn,
-        announcementEn: promoAnnouncementEn,
-        announcementRw: promoAnnouncementRw || promoAnnouncementEn,
-        bannerImageUrl: promoImageUrl,
-        targetDepartment: promoTargetDept,
-        isActive: true,
-      }),
-    });
-    setPromoHeadlineEn('');
-    setPromoHeadlineRw('');
-    setPromoAnnouncementEn('');
-    setPromoAnnouncementRw('');
-    onWebsiteUpdated?.();
-    setWebsiteMsg('New promotion published to the public website!');
-    await loadAll();
-  };
-
-  const handleTogglePromoActive = async (promo: PromotionItem) => {
-    await apiRequest(`/api/manager/promotions/${promo.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ isActive: promo.is_active === 0 }),
-    });
-    onWebsiteUpdated?.();
-    await loadAll();
-  };
-
-  const handleDeletePromo = async (promoId: string) => {
-    await apiRequest(`/api/manager/promotions/${promoId}`, { method: 'DELETE' });
-    onWebsiteUpdated?.();
-    await loadAll();
-  };
-
   const handleTickFinished = async (jobId: string) => {
     await apiRequest(`/api/jobs/${jobId}/tick-finished`, { method: 'POST' });
+    await loadAll();
+  };
+
+  const handleReviewJob = async (
+    jobId: string,
+    decision: 'approve' | 'request_corrections' | 'deliver',
+    reviewNotes?: string
+  ) => {
+    await apiRequest(`/api/jobs/${jobId}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, reviewNotes }),
+    });
     await loadAll();
   };
 
@@ -439,7 +619,24 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
     await loadAll();
   };
 
-  // SVG Area Chart Calculations
+  const handleNotificationClick = async (n: NotificationItem) => {
+    if (n.is_read === 0) {
+      await apiRequest(`/api/notifications/${n.id}/read`, { method: 'POST' }).catch(() => {});
+    }
+    setShowNotifDrawer(false);
+    if (n.link_chat_id) {
+      setActiveChatId(n.link_chat_id);
+      setNav('chats');
+    } else if (n.link_job_id) {
+      setNav('jobs');
+    } else if (n.kind?.includes('security')) {
+      setNav('staff');
+      setStaffSubTab('security');
+    }
+    loadAll().catch(() => {});
+  };
+
+  // Overview SVG Chart
   const series = overview?.series || [];
   const maxVal = Math.max(10, ...series.map((s) => Math.max(s.revenueRwf, s.received * 1000)));
   const chartW = 760;
@@ -456,9 +653,7 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
     return { x, y, item: s };
   });
 
-  const linePath = points
-    .map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
-    .join(' ');
+  const linePath = points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
   const areaPath =
     points.length > 0
       ? `${linePath} L ${points[points.length - 1].x.toFixed(1)} ${(padY + innerH).toFixed(1)} L ${points[0].x.toFixed(1)} ${(padY + innerH).toFixed(1)} Z`
@@ -475,11 +670,38 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
       j.client_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
       j.job_title.toLowerCase().includes(searchQuery.toLowerCase());
     if (!matchesSearch) return false;
-    if (jobFilter === 'pending') return j.status === 'Quoted' || j.status === 'In progress' || j.status === 'Client review';
-    if (jobFilter === 'approved') return j.status === 'Paid';
+    if (jobFilter === 'pending') return j.status === 'Assigned' || j.status === 'Quoted' || j.status === 'In progress';
+    if (jobFilter === 'awaiting_approval') {
+      return j.status === 'Awaiting Approval' || j.status === 'Client review' || j.status === 'Needs Corrections';
+    }
+    if (jobFilter === 'approved') return j.status === 'Paid' || j.status === 'Approved';
     if (jobFilter === 'rejected') return j.status === 'Rejected';
     if (jobFilter === 'completed') return j.status === 'Finished' || j.status === 'Printed' || j.status === 'Delivered';
     return true;
+  });
+
+  const filteredRecipients = recipients.filter((r) => {
+    if (recipientFilter === 'client' && r.role !== 'client') return false;
+    if (recipientFilter === 'staff' && r.role === 'client') return false;
+    if (!recipientSearch.trim()) return true;
+    const q = recipientSearch.toLowerCase();
+    return (
+      r.name.toLowerCase().includes(q) ||
+      (r.email || '').toLowerCase().includes(q) ||
+      (r.phone || '').toLowerCase().includes(q) ||
+      (r.worker_category_name || '').toLowerCase().includes(q)
+    );
+  });
+
+  const filteredAccounts = accountsList.filter((a) => {
+    if (accountRoleFilter !== 'all' && a.role !== accountRoleFilter) return false;
+    if (!accountSearch.trim()) return true;
+    const q = accountSearch.toLowerCase();
+    return (
+      a.name.toLowerCase().includes(q) ||
+      (a.email || '').toLowerCase().includes(q) ||
+      (a.phone || '').toLowerCase().includes(q)
+    );
   });
 
   const activeChat = chats.find((c) => c.id === activeChatId) || filteredChats[0] || null;
@@ -487,7 +709,7 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
 
   return (
     <div className="min-h-screen bg-[#09080C] text-stone-100 flex flex-col lg:flex-row">
-      {/* Left Sidebar (matching dark obsidian & plum active highlight) */}
+      {/* Left Sidebar */}
       <aside className="w-full lg:w-60 shrink-0 border-b lg:border-b-0 lg:border-r border-white/10 bg-[#0D0C11] flex flex-col justify-between p-4">
         <div>
           <div className="flex items-center gap-2.5 px-2 py-2">
@@ -501,12 +723,13 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
             {(
               [
                 ['dashboard', 'Dashboard', Activity],
-                ['website', 'Website & Promos', ImageIcon],
+                ['analytics', 'Analytics', BarChart3],
+                ['website', 'Website Studio', ImageIcon],
                 ['reports', 'Reports & PDF', FileBarChart2],
-                ['chats', 'Chats & Audit', MessageSquare],
+                ['chats', 'Chats & Groups', MessageSquare],
                 ['jobs', `Job Cards (${jobs.length})`, Briefcase],
                 ['field', 'Field Logs', Camera],
-                ['staff', 'Staff & Roles', Users],
+                ['staff', 'Staff & Security', Users],
               ] as const
             ).map(([key, label, Icon]) => {
               const active = nav === key;
@@ -570,7 +793,7 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
               Welcome, <span className="text-[#C7A6C7]">{firstName}</span>
             </h1>
             <p className="mt-0.5 text-xs text-stone-400">
-              Here is your studio, design, reception, and visitor operations overview.
+              Here is your studio, design, reception, security, and website operations control panel.
             </p>
           </div>
 
@@ -598,29 +821,32 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
               <Settings className="h-4 w-4" />
             </button>
 
-            <div className="flex items-center gap-2.5 rounded-full border border-white/10 bg-[#141219] py-1.5 pl-1.5 pr-3">
-              <div className="flex h-7 w-7 items-center justify-center rounded-full bg-[#C7A6C7]/25 text-xs font-semibold text-[#E8D5E8]">
-                {firstName.slice(0, 2).toUpperCase()}
-              </div>
-              <div className="hidden sm:block text-left">
-                <p className="text-xs font-medium text-white leading-tight">{user.name}</p>
-                <p className="text-[10px] text-stone-400 leading-tight">{user.email}</p>
-              </div>
-            </div>
+            <UserAccountMenu
+              user={user}
+              lang={lang}
+              darkMode={darkMode}
+              onChangeLang={setLang}
+              onToggleTheme={setDarkMode}
+              onUserUpdated={(updated) => {
+                onUserUpdated?.(updated);
+              }}
+              onLogout={onLogout}
+            />
           </div>
         </header>
 
-        {/* Sub-Toolbar (Quick Section Switches + Search) */}
+        {/* Sub-Toolbar */}
         <div className="mt-5 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-1.5 rounded-full bg-[#121117] border border-white/10 p-1 overflow-x-auto">
             {(
               [
                 ['dashboard', 'Overview'],
-                ['website', 'Website & Promos'],
+                ['analytics', 'Analytics'],
+                ['website', 'Website Studio'],
                 ['reports', 'Reports'],
                 ['chats', 'Chats'],
                 ['jobs', 'Job Cards'],
-                ['staff', 'Staff'],
+                ['staff', 'Staff & Security'],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -654,46 +880,47 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
         {showNotifDrawer && (
           <div className="mt-4 rounded-2xl border border-white/10 bg-[#141219] p-4">
             <div className="flex items-center justify-between border-b border-white/10 pb-2">
-              <span className="text-xs font-semibold text-white">Recent Alerts & Reports</span>
+              <span className="text-xs font-semibold text-white">Recent Alerts, Approvals & Security Events</span>
               <button
                 type="button"
-                onClick={() =>
-                  apiRequest('/api/notifications/read-all', { method: 'POST' }).then(() => loadAll())
-                }
+                onClick={() => apiRequest('/api/notifications/read-all', { method: 'POST' }).then(() => loadAll())}
                 className="text-xs text-[#C7A6C7] hover:underline cursor-pointer"
               >
                 Mark all read
               </button>
             </div>
-            <div className="mt-2 max-h-44 space-y-2 overflow-y-auto text-xs">
+            <div className="mt-2 max-h-48 space-y-2 overflow-y-auto text-xs">
               {notifications.length === 0 ? (
                 <p className="text-stone-500 py-2">No notifications yet.</p>
               ) : (
-                notifications.slice(0, 8).map((n) => (
-                  <div key={n.id} className="flex items-center justify-between gap-4 py-1">
-                    <div>
+                notifications.slice(0, 12).map((n) => (
+                  <button
+                    key={n.id}
+                    type="button"
+                    onClick={() => handleNotificationClick(n)}
+                    className={`w-full flex items-center justify-between gap-4 rounded-lg px-2.5 py-1.5 text-left hover:bg-white/5 cursor-pointer ${
+                      n.is_read === 0 ? 'bg-white/[0.03]' : ''
+                    }`}
+                  >
+                    <div className="min-w-0">
                       <span className="font-medium text-white">{n.title}</span>
                       <span className="ml-2 text-stone-400">{n.body}</span>
                     </div>
                     <span className="font-mono text-[10px] text-stone-500 shrink-0">
                       {new Date(n.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </span>
-                  </div>
+                  </button>
                 ))
               )}
             </div>
           </div>
         )}
 
-        {/* ================================================================ */}
-        {/* VIEW 1: BENTO DASHBOARD OVERVIEW (Matching Attached Visual Style) */}
-        {/* ================================================================ */}
+        {/* VIEW 1: BENTO DASHBOARD OVERVIEW */}
         {nav === 'dashboard' && overview && (
           <div className="mt-6 space-y-5">
             <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-              {/* Left Column (2 Stacked Bento Cards) */}
               <div className="space-y-5 lg:col-span-4">
-                {/* Total Revenue & Job Value */}
                 <div className="rounded-2xl border border-white/10 bg-[#141219] p-5">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-medium text-stone-300">Verified Intake</span>
@@ -727,41 +954,38 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
                   </div>
                 </div>
 
-                {/* Plum Radial Glow Feature Card */}
                 <div className="relative overflow-hidden rounded-2xl border border-white/10 bg-[#141219] p-5">
                   <div
                     aria-hidden="true"
                     className="pointer-events-none absolute inset-x-0 bottom-0 h-32 bg-[radial-gradient(ellipse_at_bottom,rgba(199,166,199,0.28),transparent_72%)]"
                   />
                   <div className="relative">
-                    <h2 className="font-display text-base font-semibold text-white">
-                      Studio Policy & AI Controls
-                    </h2>
+                    <h2 className="font-display text-base font-semibold text-white">Studio Analytics & Policy</h2>
                     <p className="mt-1.5 text-xs leading-relaxed text-stone-400">
-                      Edit window is set to{' '}
-                      <span className="font-mono text-stone-200">
-                        {settingsData?.company.edit_window_minutes || 60} mins
-                      </span>
-                      . AI Receptionist is currently{' '}
-                      <span className="text-stone-200">
-                        {settingsData?.company.ai_enabled ? 'Active' : 'Off (Stage 3)'}
-                      </span>
-                      .
+                      Edit window is <span className="font-mono text-stone-200">{settingsData?.company.edit_window_minutes || 60} mins</span>.
+                      Strict login is <span className="text-stone-200">{settingsData?.company.strict_login_only ? 'Enforced' : 'Preview Mode'}</span>.
                     </p>
                     <div className="mt-4 flex flex-wrap gap-2">
                       <button
                         type="button"
-                        onClick={() => setNav('settings')}
+                        onClick={() => setNav('analytics')}
                         className="rounded-full bg-[#B992B9] px-4 py-2 text-xs font-semibold text-[#0B0A0E] hover:bg-[#cca9cc] transition-colors cursor-pointer"
                       >
-                        Configure Rules & AI Prices
+                        Open Department Analytics
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setNav('settings')}
+                        className="rounded-full border border-white/15 px-3.5 py-2 text-xs font-medium text-stone-200 hover:bg-white/10 cursor-pointer"
+                      >
+                        Policy
                       </button>
                     </div>
                   </div>
                 </div>
               </div>
 
-              {/* Middle Column (Reception & Staff Watchlist) */}
+              {/* Team Watchlist with Live Presence & Clickable Worker Drilldown */}
               <div className="rounded-2xl border border-white/10 bg-[#141219] p-5 lg:col-span-4 flex flex-col justify-between">
                 <div>
                   <div className="flex items-center justify-between gap-2">
@@ -790,27 +1014,32 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
 
                   {watchlistTab === 'reception' && (
                     <div className="mt-4 space-y-3">
-                      {overview.receptionPerformance.receptionists.map((rec) => (
-                        <div
-                          key={rec.id}
-                          className="flex items-center justify-between border-b border-white/10 pb-2.5 last:border-0 text-xs"
-                        >
-                          <div>
-                            <p className="font-medium text-white">{rec.name}</p>
-                            <p className="text-[11px] text-stone-400">
-                              Desk: {rec.desk_focus || 'all'} · {rec.messages_sent} msgs
-                            </p>
+                      {overview.receptionPerformance.receptionists.map((rec) => {
+                        const online = rec.is_online || onlineIds.has(rec.id);
+                        return (
+                          <div
+                            key={rec.id}
+                            className="flex items-center justify-between border-b border-white/10 pb-2.5 last:border-0 text-xs"
+                          >
+                            <div>
+                              <p className="font-medium text-white flex items-center gap-2">
+                                <span className={`h-2 w-2 rounded-full ${online ? 'bg-emerald-400' : 'bg-stone-500'}`} />
+                                {rec.name}
+                              </p>
+                              <p className="text-[11px] text-stone-400">
+                                Desk: {rec.desk_focus || 'all'} · {rec.messages_sent} msgs
+                              </p>
+                            </div>
+                            <div className="text-right font-mono tabular-nums">
+                              <p className="font-semibold text-white">{rec.jobs_created} cards</p>
+                              <p className="text-[11px] text-emerald-400">
+                                {overview.receptionPerformance.avgWaitMinutes}m avg wait
+                              </p>
+                            </div>
                           </div>
-                          <div className="text-right font-mono tabular-nums">
-                            <p className="font-semibold text-white">{rec.jobs_created} cards</p>
-                            <p className="text-[11px] text-emerald-400">
-                              {overview.receptionPerformance.avgWaitMinutes}m avg wait
-                            </p>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
 
-                      {/* Quick Manager QA note on reception client treatment */}
                       <form onSubmit={handleSubmitReview} className="pt-2 border-t border-white/10 space-y-2">
                         <p className="text-[11px] text-stone-400">Log Reception Client-Treatment Note:</p>
                         <div className="flex gap-2">
@@ -858,23 +1087,33 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
 
                   {watchlistTab === 'workers' && (
                     <div className="mt-4 max-h-64 space-y-2.5 overflow-y-auto">
-                      {overview.workerStats.map((w) => (
-                        <div
-                          key={w.id}
-                          className="flex items-center justify-between border-b border-white/10 pb-2 text-xs"
-                        >
-                          <div>
-                            <p className="font-medium text-white">{w.name}</p>
-                            <p className="text-[11px] text-stone-400">
-                              {w.category_name || 'Staff'} · {w.is_available ? 'Available' : 'Busy'}
-                            </p>
-                          </div>
-                          <div className="text-right font-mono tabular-nums">
-                            <p className="text-white">{w.finished_jobs}/{w.assigned_jobs}</p>
-                            <p className="text-[11px] text-stone-400">done/assigned</p>
-                          </div>
-                        </div>
-                      ))}
+                      {overview.workerStats.map((w) => {
+                        const online = w.is_online || onlineIds.has(w.id);
+                        return (
+                          <button
+                            key={w.id}
+                            type="button"
+                            onClick={() => handleInspectWorker(w.id)}
+                            className="w-full flex items-center justify-between border-b border-white/10 pb-2 text-left text-xs hover:bg-white/5 rounded-lg px-2 py-1 cursor-pointer"
+                          >
+                            <div>
+                              <p className="font-medium text-white flex items-center gap-2">
+                                <span className={`h-2 w-2 rounded-full ${online ? 'bg-emerald-400' : 'bg-stone-500'}`} />
+                                {w.name}
+                              </p>
+                              <p className="text-[11px] text-stone-400">
+                                {w.category_name || 'Staff'} · {online ? 'Online' : w.is_available ? 'Offline' : 'Busy'}
+                              </p>
+                            </div>
+                            <div className="text-right font-mono tabular-nums">
+                              <p className="text-white">
+                                {w.finished_jobs}/{w.assigned_jobs}
+                              </p>
+                              <p className="text-[11px] text-[#C7A6C7]">View jobs →</p>
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -885,22 +1124,14 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
                         <p className="text-stone-500">No registered clients yet.</p>
                       ) : (
                         overview.traffic.clientAccountsByMethod.map((item) => (
-                          <div
-                            key={item.auth_provider}
-                            className="flex items-center justify-between border-b border-white/10 pb-2"
-                          >
+                          <div key={item.auth_provider} className="flex items-center justify-between border-b border-white/10 pb-2">
                             <span className="capitalize text-stone-200">{item.auth_provider} Auth</span>
-                            <span className="font-mono font-semibold tabular-nums text-white">
-                              {item.cnt} clients
-                            </span>
+                            <span className="font-mono font-semibold tabular-nums text-white">{item.cnt} clients</span>
                           </div>
                         ))
                       )}
                       {overview.traffic.loginEvents.map((ev) => (
-                        <div
-                          key={ev.auth_method || 'other'}
-                          className="flex items-center justify-between border-b border-white/10 pb-2"
-                        >
+                        <div key={ev.auth_method || 'other'} className="flex items-center justify-between border-b border-white/10 pb-2">
                           <span className="text-stone-400">Sign-in events ({ev.auth_method})</span>
                           <span className="font-mono tabular-nums text-[#C7A6C7]">{ev.cnt}</span>
                         </div>
@@ -910,7 +1141,7 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
                 </div>
               </div>
 
-              {/* Right Column (2x2 Operations Grid matching My Portfolio 4-tile grid) */}
+              {/* Right Column: Operations Grid */}
               <div className="rounded-2xl border border-white/10 bg-[#141219] p-5 lg:col-span-4">
                 <div className="flex items-center justify-between">
                   <h2 className="font-display text-sm font-semibold text-white">Operations Grid</h2>
@@ -931,7 +1162,7 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
                       {overview.jobPerformance.finished}/{overview.jobPerformance.received}
                     </p>
                     <p className="mt-1 text-[11px] text-emerald-400 font-mono">
-                      {overview.jobPerformance.deadlinesMet} on-time · {overview.jobPerformance.deadlinesMissed} late
+                      {overview.jobPerformance.awaitingApproval} awaiting · {overview.jobPerformance.deadlinesMissed} late
                     </p>
                   </div>
 
@@ -968,16 +1199,12 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
               </div>
             </div>
 
-            {/* Bottom Full-Width Area Chart (Matching Portfolio Performance Chart) */}
+            {/* Bottom Full-Width Area Chart */}
             <div className="rounded-2xl border border-white/10 bg-[#141219] p-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="font-display text-base font-semibold text-white">
-                    Job Card & Revenue Performance
-                  </h2>
-                  <p className="text-xs text-stone-400">
-                    Daily revenue collected (RWF) and job cards completed across the studio
-                  </p>
+                  <h2 className="font-display text-base font-semibold text-white">Job Card & Revenue Performance</h2>
+                  <p className="text-xs text-stone-400">Daily revenue collected (RWF) and job cards completed across the studio</p>
                 </div>
 
                 <div className="flex items-center gap-1 rounded-full border border-white/10 bg-[#0D0C11] p-1 text-[11px]">
@@ -1007,9 +1234,7 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
                 {activePt && (
                   <div className="mb-2 inline-flex items-center gap-4 rounded-xl border border-white/10 bg-[#0D0C11] px-3.5 py-2 text-xs">
                     <span className="font-mono text-stone-300">{activePt.item.date}</span>
-                    <span className="font-mono font-semibold text-white">
-                      {activePt.item.revenueRwf.toLocaleString()} RWF
-                    </span>
+                    <span className="font-mono font-semibold text-white">{activePt.item.revenueRwf.toLocaleString()} RWF</span>
                     <span className="font-mono text-emerald-400">
                       {activePt.item.finished}/{activePt.item.received} jobs done
                     </span>
@@ -1023,7 +1248,6 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
                       <stop offset="100%" stopColor="#C7A6C7" stopOpacity="0.0" />
                     </linearGradient>
                   </defs>
-
                   {[0.25, 0.5, 0.75, 1].map((ratio) => {
                     const gy = padY + innerH * ratio;
                     return (
@@ -1038,10 +1262,8 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
                       />
                     );
                   })}
-
                   {areaPath && <path d={areaPath} fill="url(#plumArea)" />}
                   {linePath && <path d={linePath} fill="none" stroke="#DFC2DF" strokeWidth="2.5" />}
-
                   {points.map((pt, i) => (
                     <g key={pt.item.date} onMouseEnter={() => setHoverIdx(i)} className="cursor-pointer">
                       {activePt && activePt.item.date === pt.item.date && (
@@ -1078,65 +1300,110 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
           </div>
         )}
 
-        {/* ================================================================ */}
-        {/* VIEW 2: REPORTS & PDF                                             */}
-        {/* ================================================================ */}
-        {nav === 'reports' && (
+        {/* VIEW 1B: DEPARTMENT ANALYTICS */}
+        {nav === 'analytics' && (
           <div className="mt-6">
-            <ReportsPanel user={user} company={company} darkMode />
+            <ManagerAnalyticsPanel workers={workers} darkMode onInspectWorker={handleInspectWorker} />
           </div>
         )}
 
-        {/* ================================================================ */}
-        {/* VIEW 3: CHATS, JOB CARDS & IMMUTABLE AUDIT HISTORY                */}
-        {/* ================================================================ */}
+        {/* VIEW 2: REPORTS & PDF */}
+        {nav === 'reports' && (
+          <div className="mt-6">
+            <ReportsPanel user={user} company={company} workers={workers} darkMode />
+          </div>
+        )}
+
+        {/* VIEW 3: CHATS, TEAM GROUPS, RECIPIENT SELECTOR & AUDIT */}
         {nav === 'chats' && (
           <div className="mt-6 space-y-6">
             <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
               <div className="space-y-4 lg:col-span-4">
                 <div className="rounded-2xl border border-white/10 bg-[#141219] p-4">
-                  <div className="flex items-center justify-between">
-                    <h2 className="font-display text-sm font-semibold text-white">
-                      All Chats ({filteredChats.length})
-                    </h2>
-                    <button
-                      type="button"
-                      onClick={() => setShowJobModal(true)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-[#C7A6C7] px-2.5 py-1 text-[11px] font-semibold text-[#0B0A0E] cursor-pointer"
-                    >
-                      <Plus className="h-3 w-3" /> Job Card
-                    </button>
-                  </div>
-                  <div className="mt-3 max-h-[460px] space-y-2 overflow-y-auto">
-                    {filteredChats.map((c) => (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="font-display text-sm font-semibold text-white">All Chats ({filteredChats.length})</h2>
+                    <div className="flex items-center gap-1.5">
                       <button
-                        key={c.id}
                         type="button"
-                        onClick={() => setActiveChatId(c.id)}
-                        className={`w-full rounded-xl border px-3 py-2.5 text-left cursor-pointer ${
-                          activeChat?.id === c.id
-                            ? 'border-[#C7A6C7] bg-[#C7A6C7]/15 text-white'
-                            : 'border-white/10 bg-[#0D0C11] text-stone-300 hover:bg-white/5'
-                        }`}
+                        onClick={openRecipientPicker}
+                        title="Direct message a client or staff"
+                        className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2 py-1 text-[11px] font-medium text-white hover:bg-white/10 cursor-pointer"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-xs font-semibold">{c.title}</span>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {(c.unread_count || 0) > 0 && (
-                              <span className="rounded-full bg-[#C7A6C7] px-1.5 py-0.5 text-[10px] font-mono font-bold text-[#09080C]">
-                                {c.unread_count}
-                              </span>
-                            )}
-                            <span className="text-[10px] text-stone-400">
-                              {c.is_private_job === 1 ? 'Private Job' : c.chat_type === 'workmate' ? 'Staff' : 'Client'}
-                            </span>
-                          </div>
-                        </div>
-                        {c.last_message_preview && (
-                          <p className="mt-0.5 truncate text-[11px] text-stone-400">{c.last_message_preview}</p>
-                        )}
+                        <UserPlus className="h-3 w-3 text-[#C7A6C7]" /> Direct
                       </button>
-                    ))}
+                      <button
+                        type="button"
+                        onClick={() => openGroupModal(null)}
+                        title="Create Team Group Chat"
+                        className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2 py-1 text-[11px] font-medium text-white hover:bg-white/10 cursor-pointer"
+                      >
+                        <Users className="h-3 w-3 text-emerald-400" /> Group
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowJobModal(true)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#C7A6C7] px-2.5 py-1 text-[11px] font-semibold text-[#0B0A0E] cursor-pointer"
+                      >
+                        <Plus className="h-3 w-3" /> Job
+                      </button>
+                    </div>
+                  </div>
+                  <div className="mt-3 max-h-[480px] space-y-2 overflow-y-auto">
+                    {filteredChats.map((c) => {
+                      const isClientOnline = c.client_id ? onlineIds.has(c.client_id) : false;
+                      return (
+                        <div
+                          key={c.id}
+                          onClick={() => setActiveChatId(c.id)}
+                          className={`w-full rounded-xl border px-3 py-2.5 text-left cursor-pointer ${
+                            activeChat?.id === c.id
+                              ? 'border-[#C7A6C7] bg-[#C7A6C7]/15 text-white'
+                              : 'border-white/10 bg-[#0D0C11] text-stone-300 hover:bg-white/5'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-2 truncate text-xs font-semibold">
+                              {c.chat_type === 'client_reception' && c.client_id && (
+                                <span className={`h-2 w-2 shrink-0 rounded-full ${isClientOnline ? 'bg-emerald-400' : 'bg-stone-500'}`} />
+                              )}
+                              <span className="truncate">{c.title}</span>
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {(c.unread_count || 0) > 0 && (
+                                <span className="rounded-full bg-[#C7A6C7] px-1.5 py-0.5 text-[10px] font-mono font-bold text-[#09080C]">
+                                  {c.unread_count}
+                                </span>
+                              )}
+                              {c.chat_type === 'workmate' && c.is_private_job !== 1 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openGroupModal(c);
+                                  }}
+                                  title="Manage Group"
+                                  className="rounded p-0.5 text-stone-400 hover:bg-white/10 hover:text-white cursor-pointer"
+                                >
+                                  <Settings2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                              <span className="text-[10px] text-stone-400">
+                                {c.is_default_group === 1
+                                  ? 'Hub'
+                                  : c.is_private_job === 1
+                                  ? 'Job'
+                                  : c.chat_type === 'workmate'
+                                  ? 'Group'
+                                  : 'Client'}
+                              </span>
+                            </div>
+                          </div>
+                          {c.last_message_preview && (
+                            <p className="mt-0.5 truncate text-[11px] text-stone-400">{c.last_message_preview}</p>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               </div>
@@ -1153,7 +1420,9 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
                     setActiveChatId(chatId);
                     setNav('chats');
                   }}
+                  onManageGroup={(c) => openGroupModal(c)}
                   onTickFinished={handleTickFinished}
+                  onReviewJob={handleReviewJob}
                   onUpdateJobStatus={handleUpdateJobStatus}
                   onSendUrgentReminder={handleSendUrgent}
                   onOpenPaymentModal={(j) => setPaymentJob(j)}
@@ -1161,7 +1430,6 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
               </div>
             </div>
 
-            {/* Job Cards & Edit/Deletion Audit History */}
             <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
               <div className="rounded-2xl border border-white/10 bg-[#141219] p-5">
                 <div className="flex items-center justify-between gap-2">
@@ -1185,6 +1453,7 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
                       viewerRole="manager"
                       darkMode
                       onTickFinished={handleTickFinished}
+                      onReviewJob={handleReviewJob}
                       onUpdateStatus={handleUpdateJobStatus}
                       onSendUrgentReminder={handleSendUrgent}
                       onOpenPaymentModal={(jobItem) => setPaymentJob(jobItem)}
@@ -1224,9 +1493,7 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
           </div>
         )}
 
-        {/* ================================================================ */}
-        {/* VIEW 3B: DEDICATED JOB CARDS & STATUS FILTERS                     */}
-        {/* ================================================================ */}
+        {/* VIEW 3B: JOB CARDS */}
         {nav === 'jobs' && (
           <div className="mt-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1234,12 +1501,13 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
                 Job Cards Oversight ({filteredJobs.length})
               </h2>
               <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1 rounded-full border border-white/10 bg-[#141219] p-1 text-xs">
+                <div className="flex items-center gap-1 rounded-full border border-white/10 bg-[#141219] p-1 text-xs overflow-x-auto">
                   {(
                     [
                       ['all', 'All'],
-                      ['pending', 'Pending'],
-                      ['approved', 'Approved'],
+                      ['pending', 'In Production'],
+                      ['awaiting_approval', 'Awaiting Approval'],
+                      ['approved', 'Approved / Paid'],
                       ['rejected', 'Rejected'],
                       ['completed', 'Completed'],
                     ] as const
@@ -1248,7 +1516,7 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
                       key={key}
                       type="button"
                       onClick={() => setJobFilter(key)}
-                      className={`rounded-full px-3 py-1 font-medium cursor-pointer ${
+                      className={`rounded-full px-3 py-1 font-medium cursor-pointer whitespace-nowrap ${
                         jobFilter === key ? 'bg-[#C7A6C7] text-[#09080C]' : 'text-stone-400 hover:text-white'
                       }`}
                     >
@@ -1279,6 +1547,7 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
                     viewerRole="manager"
                     darkMode
                     onTickFinished={handleTickFinished}
+                    onReviewJob={handleReviewJob}
                     onUpdateStatus={handleUpdateJobStatus}
                     onSendUrgentReminder={handleSendUrgent}
                     onOpenPaymentModal={(jobItem) => setPaymentJob(jobItem)}
@@ -1293,469 +1562,395 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
           </div>
         )}
 
-        {/* ================================================================ */}
-        {/* VIEW 4: FIELD ENTRIES CONTROL                                     */}
-        {/* ================================================================ */}
+        {/* VIEW 4: FIELD ENTRIES CONTROL */}
         {nav === 'field' && (
           <div className="mt-6">
-            <FieldPanel viewerRole="manager" darkMode />
+            <FieldPanel viewerRole="manager" user={user} workers={workers} darkMode />
           </div>
         )}
 
-        {/* ================================================================ */}
-        {/* VIEW 5: STAFF ACCOUNTS & EXTENSIBLE WORKER CATEGORIES             */}
-        {/* ================================================================ */}
+        {/* VIEW 5: STAFF, ACCOUNTS & SECURITY ACTIVITY */}
         {nav === 'staff' && (
-          <div className="mt-6 space-y-6">
+          <div className="mt-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#141219] p-4">
+              <h2 className="font-display text-base font-semibold text-white flex items-center gap-2">
+                <Users className="h-4 w-4 text-[#C7A6C7]" />
+                Staff Provisioning, Accounts & Security Monitor
+              </h2>
+              <div className="flex flex-wrap gap-1.5 rounded-full border border-white/10 bg-[#0D0C11] p-1 text-xs">
+                {(
+                  [
+                    ['roster', 'Roster & Roles'],
+                    ['accounts', `All Accounts & Sessions (${accountsList.length})`],
+                    ['security', 'Login & Security Logs'],
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setStaffSubTab(k)}
+                    className={`rounded-full px-3.5 py-1.5 font-medium cursor-pointer ${
+                      staffSubTab === k ? 'bg-[#C7A6C7] text-[#0B0A0E]' : 'text-stone-400 hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {staffFeedback && (
               <div className="rounded-xl border border-[#C7A6C7]/40 bg-[#C7A6C7]/15 px-4 py-2.5 text-xs text-white">
                 {staffFeedback}
               </div>
             )}
 
-            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-              <div className="space-y-5 lg:col-span-5">
-                {/* Add Dynamic Worker Category */}
-                <form onSubmit={handleCreateCategory} className="rounded-2xl border border-white/10 bg-[#141219] p-5 space-y-3">
-                  <h3 className="font-display text-sm font-semibold text-white">Add New Worker Category</h3>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <input
-                      type="text"
-                      required
-                      value={newCatName}
-                      onChange={(e) => setNewCatName(e.target.value)}
-                      placeholder="e.g. Videographer"
-                      className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
-                    />
-                    <select
-                      value={newCatTemplate}
-                      onChange={(e) => setNewCatTemplate(e.target.value as typeof newCatTemplate)}
-                      className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
-                    >
-                      <option value="custom">Custom Template</option>
-                      <option value="design">Design Card Template</option>
-                      <option value="photography">Photography Card Template</option>
-                    </select>
-                  </div>
-                  <button
-                    type="submit"
-                    className="rounded-lg bg-[#C7A6C7] px-4 py-2 text-xs font-semibold text-[#0B0A0E] hover:bg-[#d6bad6] cursor-pointer"
-                  >
-                    Add Category
-                  </button>
-                </form>
-
-                {/* Create Staff Account */}
-                <form onSubmit={handleCreateStaff} className="rounded-2xl border border-white/10 bg-[#141219] p-5 space-y-3">
-                  <h3 className="font-display text-sm font-semibold text-white">Create Staff Account</h3>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <input
-                      type="text"
-                      required
-                      value={staffName}
-                      onChange={(e) => setStaffName(e.target.value)}
-                      placeholder="Full Name"
-                      className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
-                    />
-                    <input
-                      type="email"
-                      required
-                      value={staffEmail}
-                      onChange={(e) => setStaffEmail(e.target.value)}
-                      placeholder="staff@imanzistudio.rw"
-                      className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
-                    />
-                    <input
-                      type="tel"
-                      value={staffPhone}
-                      onChange={(e) => setStaffPhone(e.target.value)}
-                      placeholder="+250 78..."
-                      className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
-                    />
-                    <input
-                      type="password"
-                      required
-                      minLength={6}
-                      value={staffPassword}
-                      onChange={(e) => setStaffPassword(e.target.value)}
-                      placeholder="Password (min 6 chars)"
-                      className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
-                    />
-                    <select
-                      value={staffRole}
-                      onChange={(e) => setStaffRole(e.target.value as typeof staffRole)}
-                      className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
-                    >
-                      <option value="worker">Creative Worker</option>
-                      <option value="receptionist">Receptionist</option>
-                      <option value="manager">System Manager</option>
-                    </select>
-                    {staffRole === 'worker' ? (
+            {staffSubTab === 'roster' && (
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+                <div className="space-y-5 lg:col-span-5">
+                  <form onSubmit={handleCreateCategory} className="rounded-2xl border border-white/10 bg-[#141219] p-5 space-y-3">
+                    <h3 className="font-display text-sm font-semibold text-white">Add New Worker Category</h3>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        required
+                        value={newCatName}
+                        onChange={(e) => setNewCatName(e.target.value)}
+                        placeholder="e.g. Videographer"
+                        className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
+                      />
                       <select
-                        value={staffCatId}
-                        onChange={(e) => setStaffCatId(e.target.value)}
+                        value={newCatTemplate}
+                        onChange={(e) => setNewCatTemplate(e.target.value as typeof newCatTemplate)}
                         className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
                       >
-                        {categories.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.name}
-                          </option>
-                        ))}
+                        <option value="custom">Custom Template</option>
+                        <option value="design">Design Card Template</option>
+                        <option value="photography">Photography Card Template</option>
                       </select>
-                    ) : staffRole === 'receptionist' ? (
+                    </div>
+                    <button
+                      type="submit"
+                      className="rounded-lg bg-[#C7A6C7] px-4 py-2 text-xs font-semibold text-[#0B0A0E] hover:bg-[#d6bad6] cursor-pointer"
+                    >
+                      Add Category
+                    </button>
+                  </form>
+
+                  <form onSubmit={handleCreateStaff} className="rounded-2xl border border-white/10 bg-[#141219] p-5 space-y-3">
+                    <h3 className="font-display text-sm font-semibold text-white">Create Staff Account</h3>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        required
+                        value={staffName}
+                        onChange={(e) => setStaffName(e.target.value)}
+                        placeholder="Full Name"
+                        className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
+                      />
+                      <input
+                        type="email"
+                        required
+                        value={staffEmail}
+                        onChange={(e) => setStaffEmail(e.target.value)}
+                        placeholder="staff@oneandonly.rw"
+                        className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
+                      />
+                      <input
+                        type="tel"
+                        value={staffPhone}
+                        onChange={(e) => setStaffPhone(e.target.value)}
+                        placeholder="+250 78..."
+                        className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
+                      />
+                      <input
+                        type="password"
+                        required
+                        minLength={6}
+                        value={staffPassword}
+                        onChange={(e) => setStaffPassword(e.target.value)}
+                        placeholder="Password (min 6 chars)"
+                        className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
+                      />
                       <select
-                        value={staffDeskFocus}
-                        onChange={(e) => setStaffDeskFocus(e.target.value as typeof staffDeskFocus)}
+                        value={staffRole}
+                        onChange={(e) => setStaffRole(e.target.value as typeof staffRole)}
                         className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
                       >
-                        <option value="studio">Studio Focus</option>
-                        <option value="design">Design Focus</option>
-                        <option value="both">Both Desks</option>
+                        <option value="worker">Creative Worker</option>
+                        <option value="receptionist">Receptionist</option>
+                        <option value="manager">System Manager</option>
                       </select>
-                    ) : null}
-                  </div>
-                  <button
-                    type="submit"
-                    className="rounded-lg bg-white px-4 py-2 text-xs font-semibold text-[#0B0A0E] hover:bg-stone-200 cursor-pointer"
-                  >
-                    Create Account
-                  </button>
-                </form>
-              </div>
+                      {staffRole === 'worker' ? (
+                        <select
+                          value={staffCatId}
+                          onChange={(e) => setStaffCatId(e.target.value)}
+                          className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
+                        >
+                          {categories.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : staffRole === 'receptionist' ? (
+                        <select
+                          value={staffDeskFocus}
+                          onChange={(e) => setStaffDeskFocus(e.target.value as typeof staffDeskFocus)}
+                          className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
+                        >
+                          <option value="studio">Studio Focus</option>
+                          <option value="design">Design Focus</option>
+                          <option value="both">Both Desks</option>
+                        </select>
+                      ) : null}
+                    </div>
+                    <button
+                      type="submit"
+                      className="rounded-lg bg-white px-4 py-2 text-xs font-semibold text-[#0B0A0E] hover:bg-stone-200 cursor-pointer"
+                    >
+                      Create Account
+                    </button>
+                  </form>
+                </div>
 
-              {/* Staff Directory with Lock / Delete Controls */}
-              <div className="rounded-2xl border border-white/10 bg-[#141219] p-5 lg:col-span-7">
-                <h3 className="font-display text-sm font-semibold text-white">
-                  Staff Roster ({workers.length})
-                </h3>
-                <div className="mt-4 divide-y divide-white/10">
-                  {workers.map((member) => (
-                    <div key={member.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs">
-                      <div>
-                        <p className="font-medium text-white">
-                          {member.name}
-                          {member.is_locked === 1 && (
-                            <span className="ml-2 text-red-400 font-semibold">(Locked)</span>
-                          )}
-                        </p>
-                        <p className="text-[11px] text-stone-400">
-                          {member.email} · {member.worker_category_name || member.role}
-                        </p>
-                      </div>
+                <div className="rounded-2xl border border-white/10 bg-[#141219] p-5 lg:col-span-7">
+                  <h3 className="font-display text-sm font-semibold text-white">Staff Roster ({workers.length})</h3>
+                  <div className="mt-4 divide-y divide-white/10">
+                    {workers.map((member) => {
+                      const online = member.is_online || onlineIds.has(member.id);
+                      return (
+                        <div key={member.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs">
+                          <div>
+                            <p className="font-medium text-white flex items-center gap-2">
+                              <span className={`h-2 w-2 rounded-full ${online ? 'bg-emerald-400' : 'bg-stone-500'}`} />
+                              {member.name}
+                              {member.is_locked === 1 && <span className="text-red-400 font-semibold">(Locked)</span>}
+                            </p>
+                            <p className="text-[11px] text-stone-400">
+                              {member.email} · {member.worker_category_name || member.role} ·{' '}
+                              {online ? 'Online' : 'Offline'}
+                            </p>
+                          </div>
 
-                      {member.id !== user.id && (
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => handleToggleLock(member)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-white/15 px-2.5 py-1.5 text-[11px] text-stone-200 hover:bg-white/10 cursor-pointer"
-                          >
-                            {member.is_locked ? (
+                          <div className="flex items-center gap-2">
+                            {member.role === 'worker' && (
+                              <button
+                                type="button"
+                                onClick={() => handleInspectWorker(member.id)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-white/15 px-2.5 py-1.5 text-[11px] text-[#C7A6C7] hover:bg-white/10 cursor-pointer"
+                              >
+                                <Briefcase className="h-3 w-3" /> Jobs
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleInspectAccountActivity(member.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-white/15 px-2.5 py-1.5 text-[11px] text-stone-200 hover:bg-white/10 cursor-pointer"
+                            >
+                              <Eye className="h-3 w-3" /> Sessions
+                            </button>
+                            {member.id !== user.id && (
                               <>
-                                <Unlock className="h-3 w-3 text-emerald-400" /> Unlock
-                              </>
-                            ) : (
-                              <>
-                                <Lock className="h-3 w-3 text-amber-400" /> Lock
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleLock(member)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-white/15 px-2.5 py-1.5 text-[11px] text-stone-200 hover:bg-white/10 cursor-pointer"
+                                >
+                                  {member.is_locked ? (
+                                    <>
+                                      <Unlock className="h-3 w-3 text-emerald-400" /> Unlock
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Lock className="h-3 w-3 text-amber-400" /> Lock
+                                    </>
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteStaff(member)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-red-500/30 px-2.5 py-1.5 text-[11px] text-red-400 hover:bg-red-500/10 cursor-pointer"
+                                >
+                                  Delete
+                                </button>
                               </>
                             )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteStaff(member)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-red-500/30 px-2.5 py-1.5 text-[11px] text-red-400 hover:bg-red-500/10 cursor-pointer"
-                          >
-                            <Trash2 className="h-3 w-3" /> Delete
-                          </button>
+                          </div>
                         </div>
-                      )}
-                    </div>
-                  ))}
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* ================================================================ */}
-        {/* VIEW 6: PUBLIC WEBSITE PROMOTIONS & CATEGORY COVER PHOTOS        */}
-        {/* ================================================================ */}
-        {nav === 'website' && (
-          <div className="mt-6 space-y-6">
-            {websiteMsg && (
-              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-300">
-                {websiteMsg}
               </div>
             )}
 
-            {/* Category Cover Photos Manager */}
-            <form onSubmit={handleSaveCovers} className="rounded-2xl border border-white/10 bg-[#141219] p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="font-display text-base font-semibold text-white">
-                    Category Cover Photos (Design Product & Cinematography)
-                  </h2>
-                  <p className="text-xs text-stone-400">
-                    Upload new cover photos or paste image URLs for the two main storefront cards.
-                  </p>
-                </div>
-                <button
-                  type="submit"
-                  className="rounded-lg bg-[#C7A6C7] px-4 py-2 text-xs font-semibold text-[#0B0A0E] hover:bg-[#d8bdd8] cursor-pointer"
-                >
-                  Save Cover Photos
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
-                {/* Design Product Cover */}
-                <div className="rounded-xl border border-white/10 bg-[#0D0C11] p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-white">Design Product Cover</span>
-                    <label className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-[11px] text-white hover:bg-white/10 cursor-pointer">
-                      <Upload className="h-3.5 w-3.5 text-[#C7A6C7]" />
-                      {uploadingImageKey === 'designCover' ? 'Uploading...' : 'Upload Photo'}
-                      <input
-                        type="file"
-                        accept="image/png,image/jpeg,image/webp"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) handleUploadWebsiteImage(file, 'designCover');
-                        }}
-                      />
-                    </label>
-                  </div>
-                  <div className="aspect-[16/9] w-full overflow-hidden rounded-lg bg-black/40 border border-white/10">
-                    {designCoverInput && (
-                      <img src={designCoverInput} alt="Design Cover Preview" className="h-full w-full object-cover" />
-                    )}
-                  </div>
-                  <input
-                    type="text"
-                    value={designCoverInput}
-                    onChange={(e) => setDesignCoverInput(e.target.value)}
-                    placeholder="Image URL or uploaded /api/public/media/... path"
-                    className="w-full rounded-lg border border-white/15 bg-[#141219] px-3 py-2 text-xs text-white"
-                  />
-                </div>
-
-                {/* Cinematography Cover */}
-                <div className="rounded-xl border border-white/10 bg-[#0D0C11] p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-white">Cinematography Cover</span>
-                    <label className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-[11px] text-white hover:bg-white/10 cursor-pointer">
-                      <Upload className="h-3.5 w-3.5 text-[#C7A6C7]" />
-                      {uploadingImageKey === 'cinemaCover' ? 'Uploading...' : 'Upload Photo'}
-                      <input
-                        type="file"
-                        accept="image/png,image/jpeg,image/webp"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) handleUploadWebsiteImage(file, 'cinemaCover');
-                        }}
-                      />
-                    </label>
-                  </div>
-                  <div className="aspect-[16/9] w-full overflow-hidden rounded-lg bg-black/40 border border-white/10">
-                    {cinemaCoverInput && (
-                      <img src={cinemaCoverInput} alt="Cinematography Cover Preview" className="h-full w-full object-cover" />
-                    )}
-                  </div>
-                  <input
-                    type="text"
-                    value={cinemaCoverInput}
-                    onChange={(e) => setCinemaCoverInput(e.target.value)}
-                    placeholder="Image URL or uploaded /api/public/media/... path"
-                    className="w-full rounded-lg border border-white/15 bg-[#141219] px-3 py-2 text-xs text-white"
-                  />
-                </div>
-              </div>
-            </form>
-
-            {/* Post & Manage Promotions */}
-            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-              <form onSubmit={handleCreatePromo} className="rounded-2xl border border-white/10 bg-[#141219] p-5 space-y-3 lg:col-span-5">
-                <h3 className="font-display text-sm font-semibold text-white flex items-center gap-2">
-                  <Sparkles className="h-4 w-4 text-[#C7A6C7]" />
-                  Post New Website Promotion
-                </h3>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] text-stone-400">Eyebrow Tag</label>
+            {staffSubTab === 'accounts' && (
+              <div className="rounded-2xl border border-white/10 bg-[#141219] p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
                     <input
                       type="text"
-                      value={promoEyebrowEn}
-                      onChange={(e) => setPromoEyebrowEn(e.target.value)}
-                      placeholder="LIMITED OFFER"
-                      className="mt-1 w-full rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
+                      value={accountSearch}
+                      onChange={(e) => setAccountSearch(e.target.value)}
+                      placeholder="Search account name, email, phone..."
+                      className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-1.5 text-xs text-white"
                     />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-stone-400">Discount / Badge</label>
-                    <input
-                      type="text"
-                      value={promoHighlightEn}
-                      onChange={(e) => setPromoHighlightEn(e.target.value)}
-                      placeholder="15% OFF"
-                      className="mt-1 w-full rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-stone-400">Banner Headline (English)</label>
-                  <input
-                    type="text"
-                    required
-                    value={promoHeadlineEn}
-                    onChange={(e) => setPromoHeadlineEn(e.target.value)}
-                    placeholder="e.g. Holiday Wedding & Print Promo"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-stone-400">Headline (Kinyarwanda, optional)</label>
-                  <input
-                    type="text"
-                    value={promoHeadlineRw}
-                    onChange={(e) => setPromoHeadlineRw(e.target.value)}
-                    placeholder="Igabanywa ry'Ibirori n'Icapwa"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-stone-400">Announcement Strip Text (English)</label>
-                  <input
-                    type="text"
-                    required
-                    value={promoAnnouncementEn}
-                    onChange={(e) => setPromoAnnouncementEn(e.target.value)}
-                    placeholder="15% off large-format prints & wedding coverage in Nyamasheke!"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-stone-400">Announcement Text (Kinyarwanda, optional)</label>
-                  <input
-                    type="text"
-                    value={promoAnnouncementRw}
-                    onChange={(e) => setPromoAnnouncementRw(e.target.value)}
-                    placeholder="Igabanywa rya 15% ku byapa no gufotora i Nyamasheke!"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] text-stone-400">Target Service</label>
                     <select
-                      value={promoTargetDept}
-                      onChange={(e) => setPromoTargetDept(e.target.value as 'design' | 'studio')}
-                      className="mt-1 w-full rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
+                      value={accountRoleFilter}
+                      onChange={(e) => setAccountRoleFilter(e.target.value)}
+                      className="rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-1.5 text-xs text-white"
                     >
-                      <option value="studio">Cinematography</option>
-                      <option value="design">Design Product</option>
+                      <option value="all">All Roles</option>
+                      <option value="client">Clients</option>
+                      <option value="receptionist">Receptionists</option>
+                      <option value="worker">Creative Staff</option>
+                      <option value="manager">Admins</option>
                     </select>
                   </div>
-                  <div>
-                    <label className="block text-[11px] text-stone-400">Banner Photo</label>
-                    <label className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-xs text-white hover:bg-white/10 cursor-pointer">
-                      <Upload className="h-3.5 w-3.5 text-[#C7A6C7]" />
-                      {uploadingImageKey === 'promo' ? 'Uploading...' : 'Upload Banner'}
-                      <input
-                        type="file"
-                        accept="image/png,image/jpeg,image/webp"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) handleUploadWebsiteImage(file, 'promo');
-                        }}
-                      />
-                    </label>
+                  <span className="text-xs text-stone-400">{filteredAccounts.length} accounts shown</span>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-white/10 text-[11px] uppercase text-stone-400">
+                      <tr>
+                        <th className="py-2 pr-3">Account</th>
+                        <th className="py-2 px-3">Role / Dept</th>
+                        <th className="py-2 px-3">Auth Methods</th>
+                        <th className="py-2 px-3">Sessions</th>
+                        <th className="py-2 px-3">Logins (OK/Fail)</th>
+                        <th className="py-2 px-3">Last Login</th>
+                        <th className="py-2 pl-3 text-right">Inspect</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/10">
+                      {filteredAccounts.map((acc) => {
+                        const online = acc.is_online || onlineIds.has(acc.id);
+                        return (
+                          <tr key={acc.id}>
+                            <td className="py-2.5 pr-3">
+                              <div className="flex items-center gap-2">
+                                <span className={`h-2 w-2 rounded-full ${online ? 'bg-emerald-400' : 'bg-stone-500'}`} />
+                                <div>
+                                  <p className="font-medium text-white">
+                                    {acc.name}{' '}
+                                    {acc.is_locked === 1 && <span className="text-red-400 text-[10px]">(Locked)</span>}
+                                  </p>
+                                  <p className="text-[11px] text-stone-400">{acc.email || acc.phone || 'Walk-in'}</p>
+                                </div>
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 capitalize text-stone-300">
+                              {acc.worker_category_name || acc.role}
+                            </td>
+                            <td className="py-2.5 px-3 text-[11px]">
+                              {acc.has_password ? <span className="mr-1 rounded bg-white/10 px-1.5 py-0.5">Pass</span> : null}
+                              {acc.has_google ? <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-emerald-300">Google</span> : null}
+                            </td>
+                            <td className="py-2.5 px-3 font-mono">{acc.active_sessions_count} active</td>
+                            <td className="py-2.5 px-3 font-mono">
+                              <span className="text-emerald-400">{acc.total_logins}</span> /{' '}
+                              <span className={acc.failed_logins > 0 ? 'text-red-400 font-bold' : 'text-stone-400'}>
+                                {acc.failed_logins}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3 font-mono text-[11px] text-stone-400">
+                              {acc.last_login_at ? new Date(acc.last_login_at).toLocaleString() : 'Never'}
+                            </td>
+                            <td className="py-2.5 pl-3 text-right">
+                              <button
+                                type="button"
+                                onClick={() => handleInspectAccountActivity(acc.id)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-white/15 px-2.5 py-1 text-[11px] hover:bg-white/10 cursor-pointer"
+                              >
+                                <Eye className="h-3 w-3" /> Activity
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {staffSubTab === 'security' && securityEvents && (
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+                <div className="rounded-2xl border border-white/10 bg-[#141219] p-5">
+                  <h3 className="font-display text-sm font-semibold text-white flex items-center gap-2">
+                    <ShieldAlert className="h-4 w-4 text-amber-400" />
+                    Security Alerts & Account Changes
+                  </h3>
+                  <div className="mt-3 max-h-[460px] space-y-2.5 overflow-y-auto text-xs">
+                    {securityEvents.securityLogs.length === 0 ? (
+                      <p className="text-stone-500">No security events logged yet.</p>
+                    ) : (
+                      securityEvents.securityLogs.map((ev) => (
+                        <div key={ev.id} className="rounded-xl border border-white/10 bg-[#0D0C11] p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[#C7A6C7]">{ev.title}</span>
+                            <span className="font-mono text-[10px] text-stone-400">
+                              {new Date(ev.created_at).toLocaleString()}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-stone-300">{ev.summary}</p>
+                        </div>
+                      ))
+                    )}
                   </div>
                 </div>
 
-                <input
-                  type="text"
-                  value={promoImageUrl}
-                  onChange={(e) => setPromoImageUrl(e.target.value)}
-                  placeholder="Banner image URL"
-                  className="w-full rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
-                />
-
-                <button
-                  type="submit"
-                  className="w-full rounded-lg bg-[#C7A6C7] py-2.5 text-xs font-semibold text-[#0B0A0E] hover:bg-[#d8bdd8] cursor-pointer"
-                >
-                  Publish Promotion to Website
-                </button>
-              </form>
-
-              <div className="rounded-2xl border border-white/10 bg-[#141219] p-5 lg:col-span-7">
-                <h3 className="font-display text-sm font-semibold text-white">
-                  Active & Saved Promotions ({promotionsList.length})
-                </h3>
-                <div className="mt-4 space-y-3 max-h-[520px] overflow-y-auto">
-                  {promotionsList.map((promo) => (
-                    <div
-                      key={promo.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#0D0C11] p-3 text-xs"
-                    >
-                      <div className="flex items-center gap-3 min-w-0 flex-1">
-                        <img
-                          src={promo.banner_image_url}
-                          alt={promo.headline_en}
-                          className="h-14 w-20 shrink-0 rounded-lg object-cover border border-white/10"
-                        />
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="font-semibold text-white truncate">{promo.headline_en}</span>
-                            <span className="rounded bg-[#C7A6C7]/20 px-1.5 py-0.5 font-mono text-[10px] text-[#E6CEE6]">
-                              {promo.highlight_text}
-                            </span>
-                          </div>
-                          <p className="mt-0.5 text-[11px] text-stone-400 truncate">{promo.announcement_en}</p>
+                <div className="rounded-2xl border border-white/10 bg-[#141219] p-5">
+                  <h3 className="font-display text-sm font-semibold text-white flex items-center gap-2">
+                    <Laptop className="h-4 w-4 text-emerald-400" />
+                    Recent Login Attempts
+                  </h3>
+                  <div className="mt-3 max-h-[460px] space-y-2.5 overflow-y-auto text-xs">
+                    {securityEvents.loginLogs.map((l) => (
+                      <div key={l.id} className="rounded-xl border border-white/10 bg-[#0D0C11] p-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-white">
+                            {l.user_name || l.email || 'Unknown'}{' '}
+                            <span className="text-[10px] text-stone-400">({l.portal || l.user_role || '-'})</span>
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                              l.success === 1 ? 'bg-emerald-500/20 text-emerald-300' : 'bg-red-500/20 text-red-300'
+                            }`}
+                          >
+                            {l.success === 1 ? 'SUCCESS' : 'FAILED'}
+                          </span>
                         </div>
+                        <p className="mt-1 font-mono text-[10px] text-stone-400">
+                          {l.auth_method} · IP: {l.ip_address || 'Unknown'} · {new Date(l.created_at).toLocaleString()}
+                          {l.failure_reason ? ` · ${l.failure_reason}` : ''}
+                        </p>
                       </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => handleTogglePromoActive(promo)}
-                          className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-medium cursor-pointer ${
-                            promo.is_active === 1
-                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                              : 'border-white/15 bg-white/5 text-stone-400'
-                          }`}
-                        >
-                          {promo.is_active === 1 ? 'Visible' : 'Hidden'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeletePromo(promo.id)}
-                          aria-label="Delete promotion"
-                          className="rounded-lg border border-red-500/30 p-1.5 text-red-400 hover:bg-red-500/10 cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
           </div>
         )}
 
-        {/* ================================================================ */}
-        {/* VIEW 7: COMPANY SETTINGS, EDIT PERIOD & AI CATALOG PRICING        */}
-        {/* ================================================================ */}
+        {/* VIEW 6: PUBLIC WEBSITE & PROMOTION STUDIO */}
+        {nav === 'website' && (
+          <div className="mt-6">
+            <ManagerWebsiteStudio
+              company={company}
+              catalog={catalog}
+              promotionsList={promotionsList}
+              onCompanyUpdated={onCompanyUpdated}
+              onWebsiteUpdated={onWebsiteUpdated}
+              onReload={loadAll}
+            />
+          </div>
+        )}
+
+        {/* VIEW 7: COMPANY SETTINGS & AI PRICING */}
         {nav === 'settings' && settingsData && (
           <form onSubmit={handleSaveSettings} className="mt-6 space-y-6">
             {settingsSavedMsg && (
@@ -1847,16 +2042,10 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
                 <div className="flex items-center justify-between">
                   <div>
                     <h2 className="font-display text-base font-semibold text-white">AI Receptionist & Fixed Prices</h2>
-                    <p className="text-xs text-stone-400">
-                      Only prices entered here are quoted by the AI when active (Stage 3).
-                    </p>
+                    <p className="text-xs text-stone-400">Only prices entered here are quoted by the AI when active.</p>
                   </div>
                   <label className="flex items-center gap-2 text-xs text-white cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={cfgAiEnabled}
-                      onChange={(e) => setCfgAiEnabled(e.target.checked)}
-                    />
+                    <input type="checkbox" checked={cfgAiEnabled} onChange={(e) => setCfgAiEnabled(e.target.checked)} />
                     AI Active
                   </label>
                 </div>
@@ -1889,11 +2078,13 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
         )}
       </div>
 
+      {/* MODALS */}
       {showJobModal && (
         <JobCardModal
           chat={activeChat && activeChat.chat_type === 'client_reception' ? activeChat : null}
           workmateChats={workmateChats}
           workers={workers}
+          catalog={catalog}
           onClose={() => setShowJobModal(false)}
           onCreated={() => {
             setShowJobModal(false);
@@ -1908,6 +2099,320 @@ export const ManagerWorkspace: React.FC<ManagerWorkspaceProps> = ({
           onClose={() => setPaymentJob(null)}
           onSuccess={() => loadAll().catch(() => {})}
         />
+      )}
+
+      {/* Quick Recipient Picker Modal */}
+      {showRecipientPicker && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setShowRecipientPicker(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-white/15 bg-[#141219] p-5 text-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-3">
+              <h3 className="font-display text-sm font-semibold">Direct Message Customer or Staff</h3>
+              <button type="button" onClick={() => setShowRecipientPicker(false)} className="text-stone-400 hover:text-white cursor-pointer">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <input
+                type="text"
+                value={recipientSearch}
+                onChange={(e) => setRecipientSearch(e.target.value)}
+                placeholder="Search name, phone, email..."
+                className="flex-1 rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-1.5 text-xs text-white"
+              />
+              {(['all', 'client', 'staff'] as const).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setRecipientFilter(f)}
+                  className={`rounded-lg px-2.5 py-1.5 text-xs font-medium capitalize cursor-pointer ${
+                    recipientFilter === f ? 'bg-[#C7A6C7] text-[#0B0A0E]' : 'bg-[#0D0C11] text-stone-300'
+                  }`}
+                >
+                  {f}
+                </button>
+              ))}
+            </div>
+            <div className="mt-3 max-h-80 space-y-1.5 overflow-y-auto">
+              {filteredRecipients.map((r) => {
+                const online = r.is_online || onlineIds.has(r.id);
+                return (
+                  <button
+                    key={r.id}
+                    type="button"
+                    onClick={() => handleOpenDirectRecipient(r.id)}
+                    className="w-full flex items-center justify-between rounded-xl border border-white/10 bg-[#0D0C11] px-3 py-2 text-left text-xs hover:border-[#C7A6C7] cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${online ? 'bg-emerald-400' : 'bg-stone-500'}`} />
+                      <div className="min-w-0">
+                        <p className="font-semibold text-white truncate">{r.name}</p>
+                        <p className="text-[11px] text-stone-400 truncate">
+                          {r.worker_category_name || r.role} · {r.phone || r.email || 'Direct'}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="text-[11px] text-[#C7A6C7] shrink-0">Message →</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Create / Manage Team Group Chat Modal */}
+      {groupModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setGroupModalOpen(false)}
+        >
+          <form
+            onSubmit={handleSaveGroup}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg rounded-2xl border border-white/15 bg-[#141219] p-5 text-white shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-3">
+              <h3 className="font-display text-sm font-semibold">
+                {editingGroup ? `Manage Team Group: ${editingGroup.title}` : 'Create Team Group Chat'}
+              </h3>
+              <button type="button" onClick={() => setGroupModalOpen(false)} className="text-stone-400 hover:text-white cursor-pointer">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {groupMsg && <div className="rounded-lg bg-red-500/15 px-3 py-2 text-xs text-red-300">{groupMsg}</div>}
+
+            <div>
+              <label className="block text-xs text-stone-400">Group Name *</label>
+              <input
+                type="text"
+                required
+                minLength={2}
+                value={groupTitle}
+                onChange={(e) => setGroupTitle(e.target.value)}
+                placeholder="e.g. Studio Photographers & Reception Sync"
+                className="mt-1 w-full rounded-lg border border-white/15 bg-[#0D0C11] px-3 py-2 text-xs text-white"
+              />
+            </div>
+
+            <div className="flex flex-wrap gap-4 text-xs text-stone-300">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={groupSetDefault}
+                  onChange={(e) => setGroupSetDefault(e.target.checked)}
+                />
+                Set as Default Team Workmates Hub
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={groupAllowWorkers}
+                  onChange={(e) => setGroupAllowWorkers(e.target.checked)}
+                />
+                Allow Workers to Post Messages
+              </label>
+            </div>
+
+            <div>
+              <p className="text-xs text-stone-400 mb-2">
+                Select Staff Members ({groupMemberIds.length} selected)
+              </p>
+              <div className="max-h-52 space-y-1.5 overflow-y-auto rounded-xl border border-white/10 bg-[#0D0C11] p-2.5 text-xs">
+                {workers
+                  .filter((w) => w.is_locked === 0)
+                  .map((w) => {
+                    const checked = groupMemberIds.includes(w.id) || w.id === user.id;
+                    const online = w.is_online || onlineIds.has(w.id);
+                    return (
+                      <label key={w.id} className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-white/5 cursor-pointer">
+                        <span className="flex items-center gap-2">
+                          <input
+                            type="checkbox"
+                            disabled={w.id === user.id || groupSetDefault}
+                            checked={checked || groupSetDefault}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setGroupMemberIds((prev) => Array.from(new Set([...prev, w.id])));
+                              } else {
+                                setGroupMemberIds((prev) => prev.filter((id) => id !== w.id));
+                              }
+                            }}
+                          />
+                          <span className={`h-2 w-2 rounded-full ${online ? 'bg-emerald-400' : 'bg-stone-500'}`} />
+                          <span>{w.name}</span>
+                        </span>
+                        <span className="text-[11px] text-stone-400">{w.worker_category_name || w.role}</span>
+                      </label>
+                    );
+                  })}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/10">
+              {editingGroup && editingGroup.is_default_group !== 1 ? (
+                <button
+                  type="button"
+                  onClick={handleArchiveGroup}
+                  className="rounded-lg border border-red-500/40 px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10 cursor-pointer"
+                >
+                  Archive Group
+                </button>
+              ) : (
+                <span />
+              )}
+              <button
+                type="submit"
+                className="rounded-lg bg-[#C7A6C7] px-4 py-2 text-xs font-semibold text-[#0B0A0E] hover:bg-[#d8bdd8] cursor-pointer"
+              >
+                {editingGroup ? 'Save Group Changes' : 'Create Group Chat'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Worker Monitoring Drilldown Modal */}
+      {drilldownWorker && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setDrilldownWorker(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-3xl max-h-[88vh] flex flex-col rounded-2xl border border-white/15 bg-[#141219] p-5 text-white shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-3">
+              <div>
+                <h3 className="font-display text-base font-semibold flex items-center gap-2">
+                  <span
+                    className={`h-2.5 w-2.5 rounded-full ${
+                      drilldownWorker.worker.is_online || onlineIds.has(drilldownWorker.worker.id)
+                        ? 'bg-emerald-400'
+                        : 'bg-stone-500'
+                    }`}
+                  />
+                  {drilldownWorker.worker.name} — Job Monitoring
+                </h3>
+                <p className="text-xs text-stone-400">
+                  {drilldownWorker.worker.worker_category_name || drilldownWorker.worker.role} ·{' '}
+                  {drilldownWorker.summary.total} total · {drilldownWorker.summary.finished} done ·{' '}
+                  {drilldownWorker.summary.awaitingApproval} awaiting approval · {drilldownWorker.summary.overdue} overdue
+                </p>
+              </div>
+              <button type="button" onClick={() => setDrilldownWorker(null)} className="text-stone-400 hover:text-white cursor-pointer">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 flex-1 space-y-3 overflow-y-auto">
+              {drilldownWorker.jobs.length === 0 ? (
+                <p className="text-xs text-stone-400 py-8 text-center">No jobs assigned to this staff member yet.</p>
+              ) : (
+                drilldownWorker.jobs.map((j) => (
+                  <JobCardBadge
+                    key={j.id}
+                    job={j}
+                    viewerRole="manager"
+                    darkMode
+                    onTickFinished={handleTickFinished}
+                    onReviewJob={handleReviewJob}
+                    onUpdateStatus={handleUpdateJobStatus}
+                    onSendUrgentReminder={handleSendUrgent}
+                    onOpenPaymentModal={(jobItem) => setPaymentJob(jobItem)}
+                    onOpenJobChat={(chatId) => {
+                      setDrilldownWorker(null);
+                      setActiveChatId(chatId);
+                      setNav('chats');
+                    }}
+                  />
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Account Activity & Active Sessions Modal */}
+      {selectedActivity && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setSelectedActivity(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl max-h-[88vh] overflow-y-auto rounded-2xl border border-white/15 bg-[#141219] p-5 text-white shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-3">
+              <div>
+                <h3 className="font-display text-base font-semibold">
+                  {selectedActivity.account.name} — Sessions & Login History
+                </h3>
+                <p className="text-xs text-stone-400">
+                  {selectedActivity.account.email || 'Walk-in'} · Role: {selectedActivity.account.role}
+                </p>
+              </div>
+              <button type="button" onClick={() => setSelectedActivity(null)} className="text-stone-400 hover:text-white cursor-pointer">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div>
+              <h4 className="text-xs font-semibold uppercase text-stone-400 mb-2">
+                Active Device Sessions ({selectedActivity.sessions.length})
+              </h4>
+              <div className="space-y-2 text-xs">
+                {selectedActivity.sessions.length === 0 ? (
+                  <p className="text-stone-500">No active sessions.</p>
+                ) : (
+                  selectedActivity.sessions.map((s) => (
+                    <div key={s.id} className="flex items-center justify-between rounded-xl border border-white/10 bg-[#0D0C11] px-3 py-2">
+                      <div>
+                        <p className="font-medium text-white">{s.device_info || 'Browser Session'}</p>
+                        <p className="text-[11px] font-mono text-stone-400">
+                          IP: {s.ip_address || 'Unknown'} · Active:{' '}
+                          {new Date(s.last_active_at || s.created_at).toLocaleString()}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleAdminRevokeSession(s.id)}
+                        className="rounded-lg border border-red-500/40 px-2.5 py-1 text-[11px] text-red-400 hover:bg-red-500/10 cursor-pointer"
+                      >
+                        Revoke
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div>
+              <h4 className="text-xs font-semibold uppercase text-stone-400 mb-2">Recent Logins & Security Events</h4>
+              <div className="space-y-2 max-h-60 overflow-y-auto text-xs">
+                {selectedActivity.loginLogs.map((l) => (
+                  <div key={l.id} className="flex items-center justify-between rounded-lg border border-white/10 bg-[#0D0C11] px-3 py-2">
+                    <span>
+                      <strong className={l.success ? 'text-emerald-400' : 'text-red-400'}>
+                        {l.success ? 'OK' : 'FAIL'}
+                      </strong>{' '}
+                      {l.auth_method} ({l.portal}) {l.failure_reason ? `· ${l.failure_reason}` : ''}
+                    </span>
+                    <span className="font-mono text-[10px] text-stone-400">
+                      {new Date(l.created_at).toLocaleString()}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

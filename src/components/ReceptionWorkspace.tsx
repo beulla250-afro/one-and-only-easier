@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   Bell,
   Briefcase,
+  Camera,
   FileBarChart2,
   Home,
   MessageSquare,
@@ -22,15 +23,18 @@ import type {
   JobCard,
   JobStatus,
   NotificationItem,
+  RecipientOption,
   StaffMember,
   UserProfile,
 } from '../types';
 import { ChatPanel } from './ChatPanel';
 import { CompanyLogo } from './CompanyLogo';
+import { FieldPanel } from './FieldPanel';
 import { JobCardBadge } from './JobCardBadge';
 import { JobCardModal } from './JobCardModal';
 import { PaymentModal } from './PaymentModal';
 import { ReportsPanel } from './ReportsPanel';
+import { UserAccountMenu } from './UserAccountMenu';
 
 interface ReceptionWorkspaceProps {
   user: UserProfile;
@@ -49,13 +53,17 @@ export const ReceptionWorkspace: React.FC<ReceptionWorkspaceProps> = ({
   onBackToStorefront,
   onLogout,
 }) => {
-  const [mainTab, setMainTab] = useState<'dashboard' | 'chats' | 'jobs' | 'report' | 'notifications'>('dashboard');
+  const [mainTab, setMainTab] = useState<'dashboard' | 'chats' | 'jobs' | 'field' | 'report' | 'notifications'>('dashboard');
   const [chatSubTab, setChatSubTab] = useState<'clients' | 'workmates'>('clients');
   const [chats, setChats] = useState<ChatThread[]>([]);
   const [jobs, setJobs] = useState<JobCard[]>([]);
   const [workers, setWorkers] = useState<StaffMember[]>([]);
+  const [recipients, setRecipients] = useState<RecipientOption[]>([]);
+  const [recipientFilter, setRecipientFilter] = useState<'all' | 'clients' | 'staff'>('all');
+  const [recipientQuery, setRecipientQuery] = useState('');
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [onlineIds, setOnlineIds] = useState<Set<string>>(() => realtimeClient.getOnlineUserIds());
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -78,20 +86,23 @@ export const ReceptionWorkspace: React.FC<ReceptionWorkspaceProps> = ({
   const [workmatePeerId, setWorkmatePeerId] = useState('');
 
   const loadAll = async () => {
-    const [chatRes, jobRes, workerRes, notifRes] = await Promise.all([
+    const [chatRes, jobRes, workerRes, notifRes, recipRes] = await Promise.all([
       apiRequest<{ chats: ChatThread[] }>('/api/chats'),
       apiRequest<{ jobs: JobCard[] }>('/api/jobs'),
       apiRequest<{ workers: StaffMember[] }>('/api/workers'),
       apiRequest<{ notifications: NotificationItem[] }>('/api/notifications'),
+      apiRequest<{ recipients: RecipientOption[] }>('/api/recipients').catch(() => ({ recipients: [] })),
     ]);
     setChats(chatRes.chats);
     setJobs(jobRes.jobs);
     setWorkers(workerRes.workers);
     setNotifications(notifRes.notifications);
+    setRecipients(recipRes.recipients || []);
   };
 
   useEffect(() => {
     loadAll().catch(() => {});
+    return realtimeClient.subscribePresence((ids) => setOnlineIds(ids));
   }, []);
 
   useEffect(() => {
@@ -124,14 +135,43 @@ export const ReceptionWorkspace: React.FC<ReceptionWorkspaceProps> = ({
       j.client_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
       j.job_title.toLowerCase().includes(searchQuery.toLowerCase());
     if (!matchesSearch) return false;
-    if (jobFilter === 'pending') return j.status === 'Quoted' || j.status === 'In progress' || j.status === 'Client review';
-    if (jobFilter === 'approved') return j.status === 'Paid';
+    if (jobFilter === 'pending')
+      return ['Quoted', 'Assigned', 'In progress', 'Client review', 'Awaiting Approval', 'Needs Corrections'].includes(
+        j.status
+      );
+    if (jobFilter === 'approved') return j.status === 'Paid' || j.status === 'Approved';
     if (jobFilter === 'rejected') return j.status === 'Rejected';
     if (jobFilter === 'completed') return j.status === 'Finished' || j.status === 'Printed' || j.status === 'Delivered';
     return true;
   });
   const activeChat = chats.find((c) => c.id === activeChatId) || visibleChats[0] || chats[0] || null;
   const unreadCount = notifications.filter((n) => n.is_read === 0).length;
+
+  const filteredRecipients = useMemo(() => {
+    const q = recipientQuery.trim().toLowerCase();
+    return recipients.filter((r) => {
+      if (recipientFilter === 'clients' && r.role !== 'client') return false;
+      if (recipientFilter === 'staff' && r.role === 'client') return false;
+      if (!q) return true;
+      return (
+        r.name.toLowerCase().includes(q) ||
+        (r.email || '').toLowerCase().includes(q) ||
+        (r.phone || '').toLowerCase().includes(q) ||
+        (r.worker_category_name || r.role).toLowerCase().includes(q)
+      );
+    });
+  }, [recipients, recipientFilter, recipientQuery]);
+
+  const handleOpenDirectRecipient = async (recipientId: string) => {
+    const res = await apiRequest<{ chat: ChatThread }>('/api/chats/open-direct', {
+      method: 'POST',
+      body: JSON.stringify({ recipientId }),
+    });
+    await loadAll();
+    setMainTab('chats');
+    setChatSubTab(res.chat.chat_type === 'workmate' ? 'workmates' : 'clients');
+    setActiveChatId(res.chat.id);
+  };
 
   const handleCreateWalkIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -187,6 +227,18 @@ export const ReceptionWorkspace: React.FC<ReceptionWorkspaceProps> = ({
     await loadAll();
   };
 
+  const handleReviewJob = async (
+    jobId: string,
+    decision: 'approve' | 'request_corrections' | 'deliver',
+    reviewNotes?: string
+  ) => {
+    await apiRequest(`/api/jobs/${jobId}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, reviewNotes }),
+    });
+    await loadAll();
+  };
+
   const handleUpdateJobStatus = async (
     jobId: string,
     status: JobStatus,
@@ -208,13 +260,6 @@ export const ReceptionWorkspace: React.FC<ReceptionWorkspaceProps> = ({
     await apiRequest('/api/notifications/read-all', { method: 'POST' });
     await loadAll();
   };
-
-  const initials = user.name
-    .split(' ')
-    .map((p) => p[0])
-    .slice(0, 2)
-    .join('')
-    .toUpperCase();
 
   return (
     <div className="min-h-screen bg-[#0D0F13] text-stone-100 flex flex-col lg:flex-row pb-16 lg:pb-0">
@@ -270,6 +315,7 @@ export const ReceptionWorkspace: React.FC<ReceptionWorkspaceProps> = ({
                   ['dashboard', 'Dashboard', Home],
                   ['chats', `Chats (${chats.length})`, MessageSquare],
                   ['jobs', `Job Cards (${jobs.length})`, Briefcase],
+                  ['field', 'Field Reports', Camera],
                   ['report', 'Daily Reports', FileBarChart2],
                   ['notifications', `Notifications${unreadCount > 0 ? ` (${unreadCount})` : ''}`, Bell],
                 ] as const
@@ -407,19 +453,21 @@ export const ReceptionWorkspace: React.FC<ReceptionWorkspaceProps> = ({
             >
               Public Site
             </button>
-            <button
-              type="button"
-              onClick={onLogout}
-              className="hover:text-white cursor-pointer whitespace-nowrap"
-            >
-              Log out
-            </button>
-            <div
-              title={user.name}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-white/15 bg-white/10 text-xs font-semibold text-white"
-            >
-              {initials}
-            </div>
+            <UserAccountMenu
+              user={user}
+              lang={user.preferred_language || 'en'}
+              darkMode
+              onChangeLang={(nextLang) => {
+                apiRequest<{ user: UserProfile }>('/api/account/profile', {
+                  method: 'PATCH',
+                  body: JSON.stringify({ preferredLanguage: nextLang }),
+                })
+                  .then((r) => onUserUpdated?.(r.user))
+                  .catch(() => {});
+              }}
+              onUserUpdated={(u) => onUserUpdated?.(u)}
+              onLogout={onLogout}
+            />
           </nav>
         </header>
 
@@ -659,25 +707,91 @@ export const ReceptionWorkspace: React.FC<ReceptionWorkspaceProps> = ({
                   </div>
                 </div>
 
+                {/* Quick Message Recipient Selector */}
+                <div className="rounded-2xl border border-white/10 bg-[#13161D] p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-display text-xs font-semibold text-white">Quick Message Recipient</h3>
+                    <div className="flex items-center gap-1 text-[10px]">
+                      {(
+                        [
+                          ['all', 'All'],
+                          ['clients', 'Clients'],
+                          ['staff', 'Staff'],
+                        ] as const
+                      ).map(([fKey, fLbl]) => (
+                        <button
+                          key={fKey}
+                          type="button"
+                          onClick={() => setRecipientFilter(fKey)}
+                          className={`rounded px-1.5 py-0.5 cursor-pointer ${
+                            recipientFilter === fKey ? 'bg-[#2EA5AF] text-[#081214] font-semibold' : 'text-stone-400 hover:text-white'
+                          }`}
+                        >
+                          {fLbl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-stone-400" />
+                    <input
+                      type="text"
+                      value={recipientQuery}
+                      onChange={(e) => setRecipientQuery(e.target.value)}
+                      placeholder="Search any client or staff..."
+                      className="w-full rounded-lg border border-white/10 bg-[#0D0F13] pl-8 pr-2.5 py-1.5 text-xs text-white placeholder:text-stone-500 focus:border-[#2EA5AF] focus:outline-none"
+                    />
+                  </div>
+                  <div className="max-h-40 space-y-1 overflow-y-auto text-xs">
+                    {filteredRecipients.length === 0 ? (
+                      <p className="py-2 text-center text-[11px] text-stone-500">No recipients found.</p>
+                    ) : (
+                      filteredRecipients.slice(0, 15).map((r) => {
+                        const live = onlineIds.has(r.id) || r.is_online;
+                        return (
+                          <button
+                            key={r.id}
+                            type="button"
+                            onClick={() => handleOpenDirectRecipient(r.id)}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg border border-white/5 bg-[#0D0F13] px-2.5 py-1.5 text-left hover:border-[#2EA5AF]/50 cursor-pointer"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className={`h-2 w-2 rounded-full shrink-0 ${live ? 'bg-emerald-400' : 'bg-stone-500'}`} />
+                              <span className="truncate font-medium text-white">{r.name}</span>
+                            </div>
+                            <span className="text-[10px] text-stone-400 shrink-0">
+                              {r.role === 'client' ? 'Client' : r.worker_category_name || r.role}
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
                 {/* Available Staff */}
                 <div className="rounded-2xl border border-white/10 bg-[#13161D] p-4">
                   <h3 className="font-display text-xs font-semibold text-stone-300">Available Staff</h3>
-                  <div className="mt-2.5 max-h-44 space-y-1.5 overflow-y-auto text-xs">
+                  <div className="mt-2.5 max-h-40 space-y-1.5 overflow-y-auto text-xs">
                     {workers
                       .filter((w) => w.role === 'worker')
-                      .map((w) => (
-                        <div key={w.id} className="flex items-center justify-between py-1 border-b border-white/10 last:border-0">
-                          <div>
-                            <span className="font-medium text-white">{w.name}</span>
-                            <span className="ml-1.5 text-[11px] text-stone-400">
-                              · {w.worker_category_name || 'Worker'}
+                      .map((w) => {
+                        const live = onlineIds.has(w.id) || !!w.is_online;
+                        return (
+                          <div key={w.id} className="flex items-center justify-between py-1 border-b border-white/10 last:border-0">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className={`h-2 w-2 rounded-full shrink-0 ${live ? 'bg-emerald-400' : 'bg-stone-500'}`} />
+                              <span className="font-medium text-white truncate">{w.name}</span>
+                              <span className="text-[11px] text-stone-400 truncate">
+                                · {w.worker_category_name || 'Worker'}
+                              </span>
+                            </div>
+                            <span className={w.is_available ? 'text-emerald-400 font-medium shrink-0' : 'text-stone-500 shrink-0'}>
+                              {w.is_available ? 'Available' : 'Busy'}
                             </span>
                           </div>
-                          <span className={w.is_available ? 'text-emerald-400 font-medium' : 'text-stone-500'}>
-                            {w.is_available ? 'Available' : 'Busy'}
-                          </span>
-                        </div>
-                      ))}
+                        );
+                      })}
                   </div>
                 </div>
               </div>
@@ -696,6 +810,7 @@ export const ReceptionWorkspace: React.FC<ReceptionWorkspaceProps> = ({
                     setChatSubTab('workmates');
                   }}
                   onTickFinished={handleTickFinished}
+                  onReviewJob={handleReviewJob}
                   onUpdateJobStatus={handleUpdateJobStatus}
                   onSendUrgentReminder={handleSendUrgent}
                   onOpenPaymentModal={(job) => setPaymentJob(job)}
@@ -762,6 +877,7 @@ export const ReceptionWorkspace: React.FC<ReceptionWorkspaceProps> = ({
                       viewerRole={user.role}
                       darkMode
                       onTickFinished={handleTickFinished}
+                      onReviewJob={handleReviewJob}
                       onUpdateStatus={handleUpdateJobStatus}
                       onSendUrgentReminder={handleSendUrgent}
                       onOpenPaymentModal={(j) => setPaymentJob(j)}
@@ -778,11 +894,20 @@ export const ReceptionWorkspace: React.FC<ReceptionWorkspaceProps> = ({
           )}
 
           {/* ============================================================== */}
+          {/* VIEW 2.5: FIELD WORK LOG                                       */}
+          {/* ============================================================== */}
+          {mainTab === 'field' && (
+            <div className="mt-2">
+              <FieldPanel viewerRole="receptionist" user={user} workers={workers} darkMode accent="teal" />
+            </div>
+          )}
+
+          {/* ============================================================== */}
           {/* VIEW 3: DAILY REPORTS                                          */}
           {/* ============================================================== */}
           {mainTab === 'report' && (
             <div className="mt-2">
-              <ReportsPanel user={user} company={company} darkMode accent="teal" />
+              <ReportsPanel user={user} company={company} workers={workers} darkMode accent="teal" />
             </div>
           )}
 
@@ -806,7 +931,21 @@ export const ReceptionWorkspace: React.FC<ReceptionWorkspaceProps> = ({
                   <p className="py-6 text-center text-xs text-stone-400">No notifications yet.</p>
                 ) : (
                   notifications.map((n) => (
-                    <div key={n.id} className="flex items-start justify-between gap-4 py-3">
+                    <button
+                      key={n.id}
+                      type="button"
+                      onClick={() => {
+                        if (n.link_chat_id) {
+                          setActiveChatId(n.link_chat_id);
+                          setMainTab('chats');
+                        } else if (n.kind === 'field_entry') {
+                          setMainTab('field');
+                        } else if (n.link_job_id) {
+                          setMainTab('jobs');
+                        }
+                      }}
+                      className="flex w-full items-start justify-between gap-4 py-3 text-left hover:bg-white/[0.03] px-2 rounded-lg cursor-pointer"
+                    >
                       <div>
                         <p className={`text-xs font-semibold ${n.is_read ? 'text-stone-400' : 'text-white'}`}>
                           {n.title}
@@ -816,7 +955,7 @@ export const ReceptionWorkspace: React.FC<ReceptionWorkspaceProps> = ({
                       <span className="font-mono text-[11px] text-stone-500 shrink-0">
                         {new Date(n.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                       </span>
-                    </div>
+                    </button>
                   ))
                 )}
               </div>
@@ -855,6 +994,7 @@ export const ReceptionWorkspace: React.FC<ReceptionWorkspaceProps> = ({
           chat={activeChat && activeChat.chat_type === 'client_reception' ? activeChat : null}
           workmateChats={workmateChats}
           workers={workers}
+          catalog={catalog}
           onClose={() => setShowJobModal(false)}
           onCreated={() => {
             setShowJobModal(false);

@@ -5,6 +5,7 @@ import { getAuth as getFirebaseAdminAuth } from 'firebase-admin/auth';
 import fs from 'fs';
 import path from 'path';
 import { db, generateId } from './db.ts';
+import { broadcastToUsers } from './ws.ts';
 
 export type UserRole = 'client' | 'worker' | 'receptionist' | 'manager';
 
@@ -27,6 +28,8 @@ export interface AuthUser {
   notify_email?: number;
   notify_sound?: number;
   notify_job_updates?: number;
+  last_seen_at?: number | null;
+  last_login_at?: number | null;
 }
 
 export interface AuthedRequest extends Request {
@@ -39,6 +42,52 @@ const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 
 function getSessionSecret(): string {
   return process.env.SESSION_SECRET || EPHEMERAL_SESSION_SECRET;
+}
+
+export function getKigaliDateString(ts = Date.now()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Kigali',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(ts));
+}
+
+export function getKigaliDayBoundsMs(dateStr: string): { start: number; end: number } {
+  const start = new Date(`${dateStr}T00:00:00.000+02:00`).getTime();
+  const end = new Date(`${dateStr}T23:59:59.999+02:00`).getTime();
+  return {
+    start: isNaN(start) ? Date.now() - 86400000 : start,
+    end: isNaN(end) ? Date.now() : end,
+  };
+}
+
+export function getClientIp(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim().slice(0, 64);
+  }
+  return (req.socket?.remoteAddress || req.ip || 'unknown').slice(0, 64);
+}
+
+export function parseDeviceLabel(ua: string | undefined): string {
+  if (!ua) return 'Unknown Device';
+  const s = ua;
+  let browser = 'Browser';
+  if (/Edg\//i.test(s)) browser = 'Edge';
+  else if (/Chrome\//i.test(s) && !/Chromium/i.test(s)) browser = 'Chrome';
+  else if (/Firefox\//i.test(s)) browser = 'Firefox';
+  else if (/Safari\//i.test(s) && !/Chrome\//i.test(s)) browser = 'Safari';
+  else if (/node|curl|undici/i.test(s)) browser = 'API Client';
+
+  let os = 'Desktop';
+  if (/iPhone|iPad/i.test(s)) os = 'iOS';
+  else if (/Android/i.test(s)) os = 'Android';
+  else if (/Windows/i.test(s)) os = 'Windows';
+  else if (/Mac OS X|Macintosh/i.test(s)) os = 'macOS';
+  else if (/Linux/i.test(s)) os = 'Linux';
+
+  return `${browser} on ${os}`;
 }
 
 let firebaseAdminReady = false;
@@ -83,17 +132,129 @@ export function verifyPassword(password: string, storedHash: string | null): boo
   return crypto.timingSafeEqual(keyBuf, derivedBuf);
 }
 
-export function createSessionForUser(userId: string, companyId: string): string {
+export function ensureUserInDefaultGroup(userId: string, companyId: string, role: string): void {
+  if (role === 'client') return;
+  const defaults = db
+    .prepare("SELECT id FROM chats WHERE company_id = ? AND chat_type = 'workmate' AND is_default_group = 1 AND is_archived = 0")
+    .all(companyId) as Array<{ id: string }>;
+  const now = Date.now();
+  const stmt = db.prepare(
+    'INSERT OR IGNORE INTO chat_participants (chat_id, user_id, joined_at, participant_role) VALUES (?, ?, ?, ?)'
+  );
+  for (const ch of defaults) {
+    stmt.run(ch.id, userId, now, role === 'manager' ? 'admin' : 'member');
+  }
+}
+
+export function logLoginActivity(params: {
+  companyId: string;
+  userId?: string | null;
+  email?: string | null;
+  portal?: string | null;
+  authMethod: string;
+  success: boolean;
+  failureReason?: string | null;
+  req?: Request;
+}): void {
+  const ua = params.req?.headers['user-agent'];
+  const ip = params.req ? getClientIp(params.req) : 'system';
+  const device = parseDeviceLabel(typeof ua === 'string' ? ua : undefined);
+  const now = Date.now();
+  db.prepare(`
+    INSERT INTO login_activity_logs (
+      id, company_id, user_id, email, portal, auth_method, success, failure_reason,
+      device_info, ip_address, user_agent, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    generateId('log'),
+    params.companyId,
+    params.userId || null,
+    params.email || null,
+    params.portal || null,
+    params.authMethod,
+    params.success ? 1 : 0,
+    params.failureReason || null,
+    device,
+    ip,
+    typeof ua === 'string' ? ua.slice(0, 240) : null,
+    now
+  );
+}
+
+export function recordSecurityEventAndNotifyAdmin(params: {
+  companyId: string;
+  actorId?: string | null;
+  targetUserId?: string | null;
+  eventType: string;
+  title: string;
+  summary: string;
+  details?: Record<string, unknown>;
+  req?: Request;
+}): void {
+  const now = Date.now();
+  const ua = params.req?.headers['user-agent'];
+  const ip = params.req ? getClientIp(params.req) : null;
+  const device = parseDeviceLabel(typeof ua === 'string' ? ua : undefined);
+
+  db.prepare(`
+    INSERT INTO security_audit_logs (
+      id, company_id, actor_id, target_user_id, event_type, summary, details_json, ip_address, device_info, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    generateId('sec'),
+    params.companyId,
+    params.actorId || null,
+    params.targetUserId || null,
+    params.eventType,
+    params.summary,
+    params.details ? JSON.stringify(params.details) : null,
+    ip,
+    device,
+    now
+  );
+
+  const managers = db
+    .prepare("SELECT id FROM users WHERE company_id = ? AND role = 'manager' AND deleted_at IS NULL")
+    .all(params.companyId) as Array<{ id: string }>;
+
+  const insertNotif = db.prepare(`
+    INSERT INTO notifications (id, company_id, user_id, kind, title, body, link_chat_id, link_job_id, created_at)
+    VALUES (?, ?, ?, 'security_alert', ?, ?, NULL, NULL, ?)
+  `);
+  const managerIds: string[] = [];
+  for (const m of managers) {
+    managerIds.push(m.id);
+    insertNotif.run(generateId('ntf'), params.companyId, m.id, params.title, params.summary, now);
+  }
+  if (managerIds.length > 0) {
+    broadcastToUsers(params.companyId, managerIds, 'notification:new', {
+      kind: 'security_alert',
+      title: params.title,
+      body: params.summary,
+    });
+  }
+}
+
+export function createSessionForUser(userId: string, companyId: string, req?: Request): string {
   const rawToken = crypto.randomBytes(32).toString('hex');
   const hmac = crypto.createHmac('sha256', getSessionSecret()).update(rawToken).digest('hex');
   const token = `${rawToken}.${hmac}`;
   const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
   const now = Date.now();
+  const ua = typeof req?.headers['user-agent'] === 'string' ? req.headers['user-agent'].slice(0, 240) : null;
+  const ip = req ? getClientIp(req) : null;
+  const deviceInfo = parseDeviceLabel(ua || undefined);
 
   db.prepare(`
-    INSERT INTO sessions (id, user_id, company_id, token_hash, expires_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(generateId('sess'), userId, companyId, tokenHash, now + SESSION_DURATION_MS, now);
+    INSERT INTO sessions (id, user_id, company_id, token_hash, device_info, ip_address, user_agent, last_active_at, expires_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(generateId('sess'), userId, companyId, tokenHash, deviceInfo, ip, ua, now, now + SESSION_DURATION_MS, now);
+
+  db.prepare('UPDATE users SET last_login_at = ?, last_seen_at = ?, failed_login_count = 0 WHERE id = ?').run(
+    now,
+    now,
+    userId
+  );
 
   return token;
 }
@@ -119,16 +280,26 @@ export function resolveUserFromToken(token: string | undefined | null): AuthUser
            u.worker_category_id, wc.name AS worker_category_name, u.desk_focus,
            u.is_available, u.is_locked, u.avatar_url, u.preferred_language,
            u.theme_preference, u.notify_email, u.notify_sound, u.notify_job_updates,
-           u.deleted_at, s.expires_at
+           u.last_seen_at, u.last_login_at, u.deleted_at,
+           s.id AS session_id, s.expires_at, s.last_active_at
     FROM sessions s
     JOIN users u ON u.id = s.user_id
     LEFT JOIN worker_categories wc ON wc.id = u.worker_category_id
     WHERE s.token_hash = ?
-  `).get(tokenHash) as (AuthUser & { deleted_at: number | null; expires_at: number }) | undefined;
+  `).get(tokenHash) as
+    | (AuthUser & { deleted_at: number | null; session_id: string; expires_at: number; last_active_at: number | null })
+    | undefined;
 
   if (!row) return null;
-  if (row.expires_at < Date.now() || row.deleted_at !== null || row.is_locked === 1) {
+  const now = Date.now();
+  if (row.expires_at < now || row.deleted_at !== null || row.is_locked === 1) {
     return null;
+  }
+
+  // Throttled session & user last-active stamp (every 60s)
+  if (!row.last_active_at || now - row.last_active_at > 60000) {
+    db.prepare('UPDATE sessions SET last_active_at = ? WHERE id = ?').run(now, row.session_id);
+    db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(now, row.id);
   }
 
   return {
@@ -157,6 +328,8 @@ export function resolveUserFromToken(token: string | undefined | null): AuthUser
     notify_email: row.notify_email ?? 1,
     notify_sound: row.notify_sound ?? 1,
     notify_job_updates: row.notify_job_updates ?? 1,
+    last_seen_at: now,
+    last_login_at: row.last_login_at ?? null,
   };
 }
 
@@ -178,6 +351,9 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
     res.status(401).json({ error: 'Authentication required or account locked.' });
     return;
   }
+  if (token) {
+    req.sessionTokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  }
   req.authUser = user;
   next();
 }
@@ -196,10 +372,6 @@ export function requireRoles(...roles: UserRole[]) {
   };
 }
 
-/**
- * Strictly strips all financial fields from job cards when viewed by
- * graphic designers, photographers, or custom creative workers.
- */
 export function sanitizeJobCardForUser<T extends Record<string, unknown>>(
   job: T,
   user: AuthUser
@@ -217,17 +389,13 @@ export function sanitizeJobCardForUser<T extends Record<string, unknown>>(
   return workerSafe;
 }
 
-/**
- * Strict role-based chat access guard used consistently across REST APIs,
- * file downloads, AI summarization, and WebSocket broadcasts.
- */
 export function canUserAccessChat(
   user: Pick<AuthUser, 'id' | 'role' | 'company_id'>,
   chatId: string
 ): boolean {
   const chat = db
     .prepare(
-      `SELECT id, company_id, chat_type, client_id, job_card_id, is_private_job
+      `SELECT id, company_id, chat_type, client_id, job_card_id, is_private_job, is_default_group, is_archived
        FROM chats WHERE id = ?`
     )
     .get(chatId) as
@@ -238,13 +406,34 @@ export function canUserAccessChat(
         client_id: string | null;
         job_card_id: string | null;
         is_private_job: number | null;
+        is_default_group: number | null;
+        is_archived: number | null;
       }
     | undefined;
 
   if (!chat || chat.company_id !== user.company_id) return false;
 
-  if (user.role === 'manager' || user.role === 'receptionist') {
+  if (user.role === 'manager') {
     return true;
+  }
+
+  if (chat.is_archived === 1) {
+    return false;
+  }
+
+  if (user.role === 'receptionist') {
+    if (chat.chat_type === 'client_reception' || chat.is_private_job === 1 || chat.is_default_group === 1 || chat.id === 'chat_workmate_general') {
+      return true;
+    }
+    const isParticipant = db
+      .prepare('SELECT 1 FROM chat_participants WHERE chat_id = ? AND user_id = ? LIMIT 1')
+      .get(chat.id, user.id);
+    if (isParticipant) return true;
+    // Allow access to direct workmate threads if no explicit restricted membership was configured
+    const partCount = db.prepare('SELECT COUNT(*) AS cnt FROM chat_participants WHERE chat_id = ?').get(chat.id) as {
+      cnt: number;
+    };
+    return partCount.cnt === 0;
   }
 
   if (user.role === 'client') {
@@ -254,18 +443,15 @@ export function canUserAccessChat(
   if (user.role === 'worker') {
     if (chat.chat_type !== 'workmate') return false;
 
-    // General studio/design announcement channel does not carry private job cards
-    if (chat.id === 'chat_workmate_general') {
+    if (chat.is_default_group === 1 || chat.id === 'chat_workmate_general') {
       return true;
     }
 
-    // Must be an explicit participant in this workmate/private job thread
     const isParticipant = db
       .prepare('SELECT 1 FROM chat_participants WHERE chat_id = ? AND user_id = ? LIMIT 1')
       .get(chat.id, user.id);
     if (!isParticipant) return false;
 
-    // Extra isolation guard if tied to a job card: only assigned employee may access
     if (chat.job_card_id) {
       const job = db
         .prepare('SELECT assigned_worker_id FROM job_cards WHERE id = ?')

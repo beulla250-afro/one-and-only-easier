@@ -37,7 +37,8 @@ export function exportDailyReportPdf(
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
-  doc.text(`Report Date: ${report.date}   |   Prepared By: ${preparedBy}   |   Generated: ${new Date().toLocaleString()}`, 40, y);
+  const rangeText = report.endDate && report.endDate !== report.date ? `${report.date} to ${report.endDate}` : report.date;
+  doc.text(`Report Period: ${rangeText}   |   Prepared By: ${preparedBy}   |   Generated: ${new Date().toLocaleString()}`, 40, y);
   y += 14;
   doc.line(40, y, 555, y);
   y += 22;
@@ -54,8 +55,8 @@ export function exportDailyReportPdf(
   doc.text('Client', 100, y);
   doc.text('Job / Spec', 195, y);
   doc.text('Status', 355, y);
-  doc.text('Agreed', 425, y);
-  doc.text('Paid', 495, y);
+  doc.text('Agreed', 435, y);
+  doc.text('Paid', 500, y);
   y += 8;
   doc.line(40, y, 555, y);
   y += 14;
@@ -74,59 +75,136 @@ export function exportDailyReportPdf(
       doc.text(j.job_number, 40, y);
       doc.text(j.client_name.slice(0, 18), 100, y);
       doc.text(specText.slice(0, 32), 195, y);
-      doc.text(j.status, 355, y);
-      doc.text(`${(j.agreed_price_rwf || 0).toLocaleString()}`, 425, y);
-      doc.text(`${(j.amount_paid_rwf || 0).toLocaleString()}`, 495, y);
+      doc.text(j.status.slice(0, 16), 355, y);
+      doc.text(`${(j.agreed_price_rwf || 0).toLocaleString()}`, 435, y);
+      doc.text(`${(j.amount_paid_rwf || 0).toLocaleString()}`, 500, y);
       y += 15;
     }
   }
 
-  // Section 2: Field Work Entries (Studio Report)
-  if (report.department === 'studio') {
+  let sectionNum = 2;
+
+  // Section 2: Studio Transactions (Studio Report)
+  if (report.department === 'studio' && report.studioTransactions) {
     y += 12;
-    ensureSpace(60);
+    ensureSpace(64);
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(11);
-    doc.text(`2. Field Photography & Video Entries (${report.fieldEntries.length})`, 40, y);
+    doc.text(`${sectionNum}. Studio Photography & Shoot Transactions (${report.studioTransactions.length})`, 40, y);
+    sectionNum += 1;
     y += 16;
 
-    doc.setFontSize(8.5);
-    doc.text('Worker', 40, y);
-    doc.text('Location', 150, y);
-    doc.text('Event / Client', 280, y);
-    doc.text('Photos', 430, y);
-    doc.text('Videos', 485, y);
+    doc.setFontSize(8);
+    doc.text('Ref', 40, y);
+    doc.text('Photographer', 105, y);
+    doc.text('Customer / Service', 195, y);
+    doc.text('Photos', 345, y);
+    doc.text('Method', 390, y);
+    doc.text('Paid RWF', 445, y);
+    doc.text('Bal RWF', 505, y);
     y += 8;
     doc.line(40, y, 555, y);
     y += 14;
 
     doc.setFont('helvetica', 'normal');
-    if (report.fieldEntries.length === 0) {
-      doc.text('No field work entries logged for this date.', 40, y);
+    if (report.studioTransactions.length === 0) {
+      doc.text('No studio transactions logged for this period.', 40, y);
       y += 16;
     } else {
-      for (const f of report.fieldEntries) {
-        ensureSpace(20);
-        doc.text(f.worker_name.slice(0, 20), 40, y);
-        doc.text(f.location.slice(0, 24), 150, y);
-        doc.text(f.client_or_event.slice(0, 26), 280, y);
-        doc.text(String(f.images_captured), 430, y);
-        doc.text(String(f.videos_captured), 485, y);
-        y += 15;
+      for (const tx of report.studioTransactions) {
+        ensureSpace(22);
+        const flag = tx.is_reversed === 1 || tx.status === 'reversed' ? ' [REV]' : '';
+        doc.text(tx.tx_ref.slice(0, 14), 40, y);
+        doc.text((tx.photographer_name || 'Staff').slice(0, 16), 105, y);
+        doc.text(`${tx.client_name} - ${tx.service_type}${flag}`.slice(0, 28), 195, y);
+        doc.text(`${tx.photos_delivered}/${tx.photos_captured}`, 345, y);
+        doc.text(tx.payment_method.toUpperCase().slice(0, 8), 390, y);
+        doc.text(`${tx.amount_paid_rwf.toLocaleString()}`, 445, y);
+        doc.text(`${tx.balance_rwf.toLocaleString()}`, 505, y);
+        y += 14;
+      }
+    }
+
+    if (report.studioSummary) {
+      ensureSpace(32);
+      y += 4;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.5);
+      doc.text(
+        `Studio Active Totals — Agreed: ${report.studioSummary.agreedRevenueRwf.toLocaleString()} RWF  |  Paid: ${report.studioSummary.receivedRwf.toLocaleString()} RWF  |  Balance: ${report.studioSummary.balanceRwf.toLocaleString()} RWF  |  Photos Captured/Delivered: ${report.studioSummary.photosCaptured}/${report.studioSummary.photosDelivered}`,
+        40,
+        y
+      );
+      y += 14;
+    }
+  }
+
+  // Section 3: Field Work Entries (Photographers & Graphic Designers)
+  y += 12;
+  ensureSpace(64);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.text(`${sectionNum}. Field Work Reports (${report.fieldEntries.length})`, 40, y);
+  sectionNum += 1;
+  y += 16;
+
+  doc.setFontSize(8);
+  doc.text('Ref', 40, y);
+  doc.text('Staff Member', 105, y);
+  doc.text('Location / Event', 195, y);
+  doc.text('Duration', 345, y);
+  doc.text('Status', 405, y);
+  doc.text('Output', 485, y);
+  y += 8;
+  doc.line(40, y, 555, y);
+  y += 14;
+
+  doc.setFont('helvetica', 'normal');
+  if (report.fieldEntries.length === 0) {
+    doc.text('No field work entries logged for this period.', 40, y);
+    y += 16;
+  } else {
+    for (const f of report.fieldEntries) {
+      ensureSpace(36);
+      const durText = f.duration_minutes ? `${Math.floor(f.duration_minutes / 60)}h ${f.duration_minutes % 60}m` : '—';
+      const outputText =
+        f.department === 'design'
+          ? (f.quantity_spec || f.work_type || 'Design task').slice(0, 14)
+          : `${f.images_captured}P / ${f.videos_captured}V`;
+      doc.text((f.report_ref || f.id.slice(0, 10)).slice(0, 14), 40, y);
+      doc.text(`${f.worker_name} (${f.department || 'studio'})`.slice(0, 18), 105, y);
+      doc.text(`${f.location} · ${f.client_or_event}`.slice(0, 28), 195, y);
+      doc.text(durText, 345, y);
+      doc.text((f.field_status || f.status).slice(0, 15), 405, y);
+      doc.text(outputText, 485, y);
+      y += 13;
+      const expText = f.comments_experience || f.notes;
+      if (expText) {
+        const expLines = doc.splitTextToSize(`Comments & Field Experience: ${expText}`, 495);
+        ensureSpace(expLines.length * 10 + 4);
+        doc.setFontSize(7.5);
+        doc.text(expLines, 50, y);
+        y += expLines.length * 10 + 4;
+        doc.setFontSize(8);
       }
     }
   }
 
-  // Section 3: Financial Reconciliation (Entered by Reception for Accountant)
-  y += 16;
-  ensureSpace(140);
+  // Financial Reconciliation
+  y += 14;
+  ensureSpace(165);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
-  doc.text(`${report.department === 'studio' ? '3' : '2'}. Financial Summary (RWF)`, 40, y);
+  doc.text(`${sectionNum}. Financial Summary & Reconciliation (RWF)`, 40, y);
+  sectionNum += 1;
   y += 16;
 
   const grossTotal = money.cashRwf + money.momoRwf + money.airtelRwf + money.bankRwf;
   const netTotal = grossTotal - money.expensesRwf;
+  const verifiedTotal = (report.verifiedPayments || []).reduce((acc, p) => acc + Number(p.total || 0), 0);
+  const studioPaid = report.department === 'studio' ? (report.studioSummary?.receivedRwf || 0) : 0;
+  const expectedIntake = verifiedTotal + studioPaid;
+  const variance = grossTotal - expectedIntake;
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9.5);
@@ -136,18 +214,20 @@ export function exportDailyReportPdf(
     ['Airtel Money Received', `${money.airtelRwf.toLocaleString()} RWF`],
     ['Bank Transfers', `${money.bankRwf.toLocaleString()} RWF`],
     ['Gross Daily Intake', `${grossTotal.toLocaleString()} RWF`],
+    ['System Tracked Intake (Verified + Studio)', `${expectedIntake.toLocaleString()} RWF`],
+    ['Reconciliation Variance', `${variance >= 0 ? '+' : ''}${variance.toLocaleString()} RWF`],
     ['Expenses / Petty Cash', `- ${money.expensesRwf.toLocaleString()} RWF`],
   ];
   for (const [label, val] of rows) {
     doc.text(label, 40, y);
-    doc.text(val, 260, y);
-    y += 16;
+    doc.text(val, 290, y);
+    y += 15;
   }
 
-  doc.line(40, y - 4, 360, y - 4);
+  doc.line(40, y - 4, 390, y - 4);
   doc.setFont('helvetica', 'bold');
   doc.text('NET DAILY BALANCE FOR ACCOUNTANT', 40, y + 8);
-  doc.text(`${netTotal.toLocaleString()} RWF`, 260, y + 8);
+  doc.text(`${netTotal.toLocaleString()} RWF`, 290, y + 8);
   y += 28;
 
   if (money.notes.trim()) {
@@ -159,6 +239,25 @@ export function exportDailyReportPdf(
     doc.setFont('helvetica', 'normal');
     const splitNotes = doc.splitTextToSize(money.notes.trim(), 500);
     doc.text(splitNotes, 40, y);
+    y += splitNotes.length * 12 + 10;
+  }
+
+  if (report.correctionLogs && report.correctionLogs.length > 0) {
+    ensureSpace(45);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.text(`Manager Historical Correction Log (${report.correctionLogs.length})`, 40, y);
+    y += 14;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    for (const c of report.correctionLogs) {
+      ensureSpace(24);
+      const actor = c.authorized_by_name || c.requested_by_name || 'System Manager';
+      const line = `${new Date(c.created_at).toLocaleString()} · ${actor} (${c.target_type}): ${c.reason}`;
+      const wrapped = doc.splitTextToSize(line, 510);
+      doc.text(wrapped, 40, y);
+      y += wrapped.length * 10 + 4;
+    }
   }
 
   doc.save(`${companyName.replace(/\s+/g, '_')}_${report.department}_report_${report.date}.pdf`);

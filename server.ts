@@ -7,8 +7,11 @@ import {
   canUserAccessChat,
   canUserAccessJob,
   createSessionForUser,
+  ensureUserInDefaultGroup,
   extractBearerToken,
   hashPassword,
+  logLoginActivity,
+  recordSecurityEventAndNotifyAdmin,
   requireAuth,
   requireRoles,
   revokeToken,
@@ -19,6 +22,7 @@ import {
 } from './src/server/auth.ts';
 import { db, generateId, initializeDatabase } from './src/server/db.ts';
 import { registerMessagingRoutes } from './src/server/messagingRoutes.ts';
+import { registerSecurityRoutes } from './src/server/securityRoutes.ts';
 import { registerStage2Routes } from './src/server/stage2Routes.ts';
 import { registerUploadRoutes } from './src/server/uploads.ts';
 import {
@@ -27,6 +31,7 @@ import {
   broadcastToStaff,
   broadcastToUsers,
   initWebSocketServer,
+  isUserOnline,
 } from './src/server/ws.ts';
 
 initializeDatabase();
@@ -47,18 +52,27 @@ app.get('/api/health', (_req, res) => {
 
 app.get('/api/public/storefront', (req, res) => {
   const companySlug = typeof req.query.company === 'string' ? req.query.company : 'imanzi-studio';
-  const company = db
+  const companyRow = db
     .prepare(
-      `SELECT id, name, slug, tagline_en, tagline_rw, location, edit_window_minutes, ai_enabled,
-              design_cover_url, cinema_cover_url, strict_login_only
+      `SELECT id, name, slug, tagline_en, tagline_rw, location, fallback_phone, edit_window_minutes, ai_enabled,
+              design_cover_url, cinema_cover_url, strict_login_only, website_config_json
        FROM companies WHERE slug = ? LIMIT 1`
     )
     .get(companySlug) as Record<string, unknown> | undefined;
 
-  if (!company) {
+  if (!companyRow) {
     res.status(404).json({ error: 'Company not found.' });
     return;
   }
+
+  let website_config = null;
+  try {
+    website_config = companyRow.website_config_json ? JSON.parse(String(companyRow.website_config_json)) : null;
+  } catch {
+    website_config = null;
+  }
+  const { website_config_json: _wcj, ...companySafe } = companyRow;
+  const company = { ...companySafe, website_config };
 
   const catalog = db
     .prepare(
@@ -68,15 +82,30 @@ app.get('/api/public/storefront', (req, res) => {
        WHERE company_id = ? AND is_active = 1
        ORDER BY sort_order ASC`
     )
-    .all(company.id);
+    .all(companyRow.id);
 
-  const promotions = db
+  const now = Date.now();
+  const promoRows = db
     .prepare(
       `SELECT * FROM promotions
        WHERE company_id = ? AND is_active = 1
+         AND (starts_at IS NULL OR starts_at <= ?)
+         AND (expires_at IS NULL OR expires_at >= ?)
        ORDER BY sort_order ASC, created_at DESC`
     )
-    .all(company.id);
+    .all(companyRow.id, now, now) as Array<Record<string, unknown>>;
+
+  const promotions = promoRows.map((p) => {
+    let style_config = null;
+    let animation_config = null;
+    try {
+      style_config = p.style_config_json ? JSON.parse(String(p.style_config_json)) : null;
+      animation_config = p.animation_config_json ? JSON.parse(String(p.animation_config_json)) : null;
+    } catch {
+      // ignore malformed JSON
+    }
+    return { ...p, style_config, animation_config };
+  });
 
   res.json({ company, catalog, promotions });
 });
@@ -119,19 +148,13 @@ app.get('/api/auth/status', (_req, res) => {
   });
 });
 
-// Barrier-free preview login while strict_login_only = 0 (Admin can activate strict signing later)
+// Barrier-free preview login while strict_login_only = 0 and non-production (Admin can activate strict signing)
 app.post('/api/auth/quick-access', (req, res) => {
   const company = db
     .prepare('SELECT id, strict_login_only FROM companies LIMIT 1')
     .get() as { id: string; strict_login_only: number } | undefined;
   if (!company) {
     res.status(500).json({ error: 'Company not initialized.' });
-    return;
-  }
-  if (company.strict_login_only === 1) {
-    res.status(403).json({
-      error: 'Strict sign-in is enabled by Admin. Please sign in with your email and password or Google.',
-    });
     return;
   }
 
@@ -141,7 +164,14 @@ app.post('/api/auth/quick-access', (req, res) => {
     return;
   }
 
-  // Ensure baseline team accounts exist cleanly when opening any workspace so chats/job cards work immediately
+  const isProd = process.env.NODE_ENV === 'production';
+  if (company.strict_login_only === 1 || (isProd && portal !== 'client')) {
+    res.status(403).json({
+      error: 'Strict sign-in is active. Please sign in with your verified credentials.',
+    });
+    return;
+  }
+
   const seedStarterProfilesIfMissing = () => {
     const now = Date.now();
     const starterList = [
@@ -153,16 +183,17 @@ app.post('/api/auth/quick-access', (req, res) => {
     ];
     for (const s of starterList) {
       const exists = db
-        .prepare('SELECT id FROM users WHERE company_id = ? AND role = ? AND COALESCE(worker_category_id, \'\') = COALESCE(?, \'\') AND deleted_at IS NULL LIMIT 1')
+        .prepare("SELECT id FROM users WHERE company_id = ? AND role = ? AND COALESCE(worker_category_id, '') = COALESCE(?, '') AND deleted_at IS NULL LIMIT 1")
         .get(company.id, s.role, s.cat);
       if (!exists) {
+        const uid = generateId('usr');
         db.prepare(`
           INSERT INTO users (
             id, company_id, name, email, password_hash, auth_provider, role,
             worker_category_id, desk_focus, is_available, theme_preference, created_at
           ) VALUES (?, ?, ?, ?, NULL, 'password', ?, ?, ?, 1, ?, ?)
         `).run(
-          generateId('usr'),
+          uid,
           company.id,
           s.name,
           s.email,
@@ -172,12 +203,13 @@ app.post('/api/auth/quick-access', (req, res) => {
           s.role === 'client' ? 'light' : 'dark',
           now
         );
+        ensureUserInDefaultGroup(uid, company.id, s.role);
       }
     }
   };
   seedStarterProfilesIfMissing();
 
-  let userRow: (Record<string, unknown> & { id: string; company_id: string; is_locked: number; role: string }) | undefined;
+  let userRow: (Record<string, unknown> & { id: string; company_id: string; email: string | null; is_locked: number; role: string }) | undefined;
   if (portal === 'client') {
     userRow = db
       .prepare(
@@ -227,6 +259,8 @@ app.post('/api/auth/quick-access', (req, res) => {
     return;
   }
 
+  ensureUserInDefaultGroup(userRow.id, company.id, userRow.role);
+
   if (userRow.role === 'client') {
     db.prepare(`
       INSERT INTO analytics_events (id, company_id, event_type, auth_method, user_id, created_at)
@@ -234,12 +268,21 @@ app.post('/api/auth/quick-access', (req, res) => {
     `).run(generateId('evt'), company.id, userRow.id, Date.now());
   }
 
-  const token = createSessionForUser(userRow.id, company.id);
+  const token = createSessionForUser(userRow.id, company.id, req);
+  logLoginActivity({
+    companyId: company.id,
+    userId: userRow.id,
+    email: userRow.email,
+    portal,
+    authMethod: 'quick_access',
+    success: true,
+    req,
+  });
   const { password_hash: _ph, ...safeUser } = userRow;
   res.json({ token, user: safeUser });
 });
 
-// Unified Sign Up across portals (when strict_login_only = 0; restricted to client signup when strict_login_only = 1)
+// Unified Sign Up (Production & Strict Login restrict public signup strictly to client accounts)
 app.post('/api/auth/signup', (req, res) => {
   const { name, email, phone, password, portal } = req.body || {};
   const targetPortal = String(portal || 'client');
@@ -252,9 +295,9 @@ app.post('/api/auth/signup', (req, res) => {
     .prepare('SELECT id, strict_login_only FROM companies LIMIT 1')
     .get() as { id: string; strict_login_only: number };
 
-  if (company.strict_login_only === 1 && targetPortal !== 'client') {
+  if ((company.strict_login_only === 1 || process.env.NODE_ENV === 'production') && targetPortal !== 'client') {
     res.status(403).json({
-      error: 'Strict sign-in is active. Only Admin can create staff accounts from Staff & Roles.',
+      error: 'Public registration is restricted to client accounts. Only Admin can provision staff accounts.',
     });
     return;
   }
@@ -307,6 +350,8 @@ app.post('/api/auth/signup', (req, res) => {
     now
   );
 
+  ensureUserInDefaultGroup(userId, company.id, role);
+
   if (role === 'client') {
     db.prepare(`
       INSERT INTO analytics_events (id, company_id, event_type, auth_method, user_id, created_at)
@@ -314,7 +359,26 @@ app.post('/api/auth/signup', (req, res) => {
     `).run(generateId('evt'), company.id, userId, now);
   }
 
-  const token = createSessionForUser(userId, company.id);
+  const token = createSessionForUser(userId, company.id, req);
+  logLoginActivity({
+    companyId: company.id,
+    userId,
+    email: cleanEmail,
+    portal: targetPortal,
+    authMethod: 'signup',
+    success: true,
+    req,
+  });
+  recordSecurityEventAndNotifyAdmin({
+    companyId: company.id,
+    actorId: userId,
+    targetUserId: userId,
+    eventType: 'account_created',
+    title: `New ${role === 'client' ? 'Customer' : role} Registered: ${String(name).trim()}`,
+    summary: `${String(name).trim()} (${cleanEmail}) registered as ${role}.`,
+    req,
+  });
+
   const createdUser = db
     .prepare(
       `SELECT u.id, u.company_id, u.name, u.email, u.phone, u.auth_provider, u.role,
@@ -413,7 +477,7 @@ app.post('/api/auth/setup-manager', (req, res) => {
     return;
   }
 
-  const token = createSessionForUser(managerId, company.id);
+  const token = createSessionForUser(managerId, company.id, req);
   const managerUser = db
     .prepare(
       `SELECT u.id, u.company_id, u.name, u.email, u.phone, u.auth_provider, u.role,
@@ -464,7 +528,26 @@ app.post('/api/auth/register', (req, res) => {
     VALUES (?, ?, 'client_signup', 'password', ?, ?)
   `).run(generateId('evt'), company.id, userId, now);
 
-  const token = createSessionForUser(userId, company.id);
+  const token = createSessionForUser(userId, company.id, req);
+  logLoginActivity({
+    companyId: company.id,
+    userId,
+    email: cleanEmail,
+    portal: 'client',
+    authMethod: 'password_register',
+    success: true,
+    req,
+  });
+  recordSecurityEventAndNotifyAdmin({
+    companyId: company.id,
+    actorId: userId,
+    targetUserId: userId,
+    eventType: 'client_registered',
+    title: `New Client Signed Up: ${String(name).trim()}`,
+    summary: `${String(name).trim()} (${cleanEmail}) created a client account.`,
+    req,
+  });
+
   const user = db
     .prepare(
       `SELECT id, company_id, name, email, phone, auth_provider, role, worker_category_id, desk_focus, is_available, is_locked,
@@ -484,6 +567,7 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   const cleanEmail = String(email).trim().toLowerCase();
+  const companyFallback = db.prepare('SELECT id FROM companies LIMIT 1').get() as { id: string } | undefined;
   const row = db
     .prepare(
       `SELECT u.*, wc.name AS worker_category_name
@@ -494,9 +578,11 @@ app.post('/api/auth/login', (req, res) => {
     .get(cleanEmail) as
     | (Record<string, unknown> & {
         id: string;
+        name: string;
         company_id: string;
         password_hash: string | null;
         is_locked: number;
+        failed_login_count: number;
         role: string;
         worker_category_id: string | null;
         worker_category_name: string | null;
@@ -504,10 +590,58 @@ app.post('/api/auth/login', (req, res) => {
     | undefined;
 
   if (!row || !verifyPassword(String(password), row.password_hash)) {
+    const cid = row?.company_id || companyFallback?.id || 'comp_imanzi_rw';
+    logLoginActivity({
+      companyId: cid,
+      userId: row?.id || null,
+      email: cleanEmail,
+      portal: expectedPortal || row?.role || 'unknown',
+      authMethod: 'password',
+      success: false,
+      failureReason: row ? 'Incorrect password' : 'Unknown email',
+      req,
+    });
+    if (row) {
+      const nextFail = Number(row.failed_login_count || 0) + 1;
+      db.prepare('UPDATE users SET failed_login_count = ?, last_failed_login_at = ? WHERE id = ?').run(
+        nextFail,
+        Date.now(),
+        row.id
+      );
+      if (nextFail >= 3) {
+        recordSecurityEventAndNotifyAdmin({
+          companyId: cid,
+          targetUserId: row.id,
+          eventType: 'suspicious_failed_logins',
+          title: `Multiple Failed Logins: ${row.name}`,
+          summary: `${nextFail} failed password attempts on ${cleanEmail} (${row.role}).`,
+          req,
+        });
+      }
+    }
     res.status(401).json({ error: 'Invalid email or password.' });
     return;
   }
+
   if (row.is_locked === 1) {
+    logLoginActivity({
+      companyId: row.company_id,
+      userId: row.id,
+      email: cleanEmail,
+      portal: expectedPortal || row.role,
+      authMethod: 'password',
+      success: false,
+      failureReason: 'Account locked',
+      req,
+    });
+    recordSecurityEventAndNotifyAdmin({
+      companyId: row.company_id,
+      targetUserId: row.id,
+      eventType: 'locked_account_login_attempt',
+      title: `Locked Account Login Attempt: ${row.name}`,
+      summary: `Someone attempted to sign in to locked account ${cleanEmail}.`,
+      req,
+    });
     res.status(403).json({ error: 'This account has been locked by the System Manager.' });
     return;
   }
@@ -559,7 +693,18 @@ app.post('/api/auth/login', (req, res) => {
     `).run(generateId('evt'), row.company_id, row.id, Date.now());
   }
 
-  const token = createSessionForUser(row.id, row.company_id);
+  ensureUserInDefaultGroup(row.id, row.company_id, row.role);
+  const token = createSessionForUser(row.id, row.company_id, req);
+  logLoginActivity({
+    companyId: row.company_id,
+    userId: row.id,
+    email: cleanEmail,
+    portal: expectedPortal || row.role,
+    authMethod: 'password',
+    success: true,
+    req,
+  });
+
   const { password_hash: _ph, ...safeUser } = row;
   res.json({ token, user: safeUser });
 });
@@ -587,22 +732,33 @@ app.post('/api/auth/google', async (req, res) => {
         `SELECT u.*, wc.name AS worker_category_name
          FROM users u
          LEFT JOIN worker_categories wc ON wc.id = u.worker_category_id
-         WHERE u.company_id = ? AND lower(u.email) = ? AND u.deleted_at IS NULL LIMIT 1`
+         WHERE u.company_id = ? AND (u.firebase_uid = ? OR lower(u.email) = ?) AND u.deleted_at IS NULL LIMIT 1`
       )
-      .get(company.id, email) as (Record<string, unknown> & { id: string; company_id: string; is_locked: number; role: string }) | undefined;
+      .get(company.id, decoded.uid, email) as (Record<string, unknown> & { id: string; company_id: string; is_locked: number; role: string }) | undefined;
 
     if (!user) {
       const userId = generateId('usr');
+      const displayName = decoded.name || email.split('@')[0];
       db.prepare(`
         INSERT INTO users (
           id, company_id, name, email, auth_provider, firebase_uid, role, theme_preference, created_at
         ) VALUES (?, ?, ?, ?, 'google', ?, 'client', 'light', ?)
-      `).run(userId, company.id, decoded.name || email.split('@')[0], email, decoded.uid, now);
+      `).run(userId, company.id, displayName, email, decoded.uid, now);
 
       db.prepare(`
         INSERT INTO analytics_events (id, company_id, event_type, auth_method, user_id, created_at)
         VALUES (?, ?, 'client_signup', 'google', ?, ?)
       `).run(generateId('evt'), company.id, userId, now);
+
+      recordSecurityEventAndNotifyAdmin({
+        companyId: company.id,
+        actorId: userId,
+        targetUserId: userId,
+        eventType: 'client_google_signup',
+        title: `New Google Client: ${displayName}`,
+        summary: `${displayName} (${email}) signed up with Google.`,
+        req,
+      });
 
       user = db
         .prepare(
@@ -614,6 +770,16 @@ app.post('/api/auth/google', async (req, res) => {
         .get(userId) as Record<string, unknown> & { id: string; company_id: string; is_locked: number; role: string };
     } else {
       if (user.is_locked === 1) {
+        logLoginActivity({
+          companyId: company.id,
+          userId: user.id,
+          email,
+          portal: user.role,
+          authMethod: 'google',
+          success: false,
+          failureReason: 'Account locked',
+          req,
+        });
         res.status(403).json({ error: 'This account has been locked by the System Manager.' });
         return;
       }
@@ -623,7 +789,18 @@ app.post('/api/auth/google', async (req, res) => {
       `).run(generateId('evt'), company.id, user.id, now);
     }
 
-    const token = createSessionForUser(user.id, user.company_id);
+    ensureUserInDefaultGroup(user.id, user.company_id, user.role);
+    const token = createSessionForUser(user.id, user.company_id, req);
+    logLoginActivity({
+      companyId: user.company_id,
+      userId: user.id,
+      email,
+      portal: user.role,
+      authMethod: 'google',
+      success: true,
+      req,
+    });
+
     const { password_hash: _ph, ...safeUser } = user;
     res.json({ token, user: safeUser });
   } catch (err) {
@@ -639,13 +816,20 @@ app.post('/api/auth/logout', (req, res) => {
 
 app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
   const user = req.authUser!;
-  const company = db
+  const companyRow = db
     .prepare(
       `SELECT id, name, slug, tagline_en, tagline_rw, location, momo_pay_code, airtel_pay_code, fallback_phone,
-              edit_window_minutes, ai_enabled, design_cover_url, cinema_cover_url, strict_login_only
+              edit_window_minutes, ai_enabled, design_cover_url, cinema_cover_url, strict_login_only, website_config_json
        FROM companies WHERE id = ?`
     )
-    .get(user.company_id);
+    .get(user.company_id) as Record<string, unknown> | undefined;
+  let website_config = null;
+  try {
+    website_config = companyRow?.website_config_json ? JSON.parse(String(companyRow.website_config_json)) : null;
+  } catch {
+    website_config = null;
+  }
+  const company = companyRow ? { ...companyRow, website_config } : null;
   res.json({ user, company });
 });
 
@@ -655,22 +839,44 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
 
 app.get('/api/workers', requireAuth, requireRoles('receptionist', 'worker', 'manager'), (req: AuthedRequest, res) => {
   const user = req.authUser!;
-  const workers = db
+  const rows = db
     .prepare(
-      `SELECT u.id, u.name, u.email, u.phone, u.role, u.worker_category_id,
-              wc.name AS worker_category_name, wc.job_card_template, u.desk_focus, u.is_available, u.is_locked
+      `SELECT u.id, u.name, u.email, u.phone, u.avatar_url, u.role, u.worker_category_id,
+              wc.name AS worker_category_name, wc.job_card_template, u.desk_focus, u.is_available, u.is_locked,
+              u.last_seen_at,
+              (SELECT COUNT(*) FROM job_cards j
+               WHERE j.assigned_worker_id = u.id
+                 AND j.status NOT IN ('Approved', 'Finished', 'Printed', 'Delivered', 'Rejected')) AS active_jobs_count
        FROM users u
        LEFT JOIN worker_categories wc ON wc.id = u.worker_category_id
        WHERE u.company_id = ? AND u.role IN ('receptionist', 'worker', 'manager') AND u.deleted_at IS NULL
        ORDER BY u.role ASC, u.name ASC`
     )
-    .all(user.company_id);
+    .all(user.company_id) as Array<Record<string, unknown> & { id: string }>;
+
+  const workers = rows.map((w) => ({
+    ...w,
+    is_online: isUserOnline(user.company_id, w.id),
+  }));
 
   const categories = db
     .prepare('SELECT id, name, job_card_template FROM worker_categories WHERE company_id = ? ORDER BY created_at ASC')
     .all(user.company_id);
 
   res.json({ workers, categories });
+});
+
+app.get('/api/clients', requireAuth, requireRoles('receptionist', 'manager'), (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const clientsList = db
+    .prepare(
+      `SELECT id, name, email, phone, avatar_url, auth_provider, created_at
+       FROM users
+       WHERE company_id = ? AND role = 'client' AND deleted_at IS NULL AND is_locked = 0
+       ORDER BY name ASC`
+    )
+    .all(user.company_id);
+  res.json({ clients: clientsList });
 });
 
 app.post('/api/workers/availability', requireAuth, requireRoles('worker', 'receptionist', 'manager'), (req: AuthedRequest, res) => {
@@ -757,6 +963,7 @@ app.post('/api/clients/walkin', requireAuth, requireRoles('receptionist', 'manag
 
 app.get('/api/chats', requireAuth, (req: AuthedRequest, res) => {
   const user = req.authUser!;
+  const includeArchived = user.role === 'manager' && req.query.includeArchived === '1';
 
   if (user.role === 'client') {
     const chats = db
@@ -767,7 +974,7 @@ app.get('/api/chats', requireAuth, (req: AuthedRequest, res) => {
                 (SELECT m.body FROM messages m WHERE m.chat_id = c.id AND m.deleted_at IS NULL ORDER BY m.created_at DESC LIMIT 1) AS last_message_preview
          FROM chats c
          LEFT JOIN catalog_items ci ON ci.id = c.catalog_item_id
-         WHERE c.company_id = ? AND c.chat_type = 'client_reception' AND c.client_id = ?
+         WHERE c.company_id = ? AND c.chat_type = 'client_reception' AND c.client_id = ? AND COALESCE(c.is_archived, 0) = 0
          ORDER BY c.last_message_at DESC`
       )
       .all(user.id, user.company_id, user.id);
@@ -776,18 +983,24 @@ app.get('/api/chats', requireAuth, (req: AuthedRequest, res) => {
   }
 
   if (user.role === 'worker') {
-    // Workers see ONLY general team channel + workmate/private job chats where they are explicit participants
     const chats = db
       .prepare(
         `SELECT c.*,
+                (SELECT COUNT(*) FROM chat_participants cp WHERE cp.chat_id = c.id) AS participant_count,
                 (SELECT COUNT(*) FROM messages m
-                 WHERE m.chat_id = c.id AND m.deleted_at IS NULL AND (m.sender_id IS NULL OR m.sender_id != ?) AND m.read_at IS NULL) AS unread_count,
+                 WHERE m.chat_id = c.id AND m.deleted_at IS NULL AND (m.sender_id IS NULL OR m.sender_id != ?)
+                   AND m.read_at IS NULL
+                   AND NOT EXISTS (
+                     SELECT 1 FROM message_read_receipts mrr WHERE mrr.message_id = m.id AND mrr.user_id = ? AND mrr.read_at IS NOT NULL
+                   )) AS unread_count,
                 (SELECT m.body FROM messages m WHERE m.chat_id = c.id AND m.deleted_at IS NULL ORDER BY m.created_at DESC LIMIT 1) AS last_message_preview
          FROM chats c
          WHERE c.company_id = ?
            AND c.chat_type = 'workmate'
+           AND COALESCE(c.is_archived, 0) = 0
            AND (
-             c.id = 'chat_workmate_general'
+             c.is_default_group = 1
+             OR c.id = 'chat_workmate_general'
              OR EXISTS (
                SELECT 1 FROM chat_participants cp WHERE cp.chat_id = c.id AND cp.user_id = ?
              )
@@ -798,28 +1011,33 @@ app.get('/api/chats', requireAuth, (req: AuthedRequest, res) => {
                AND j.assigned_worker_id IS NOT NULL
                AND j.assigned_worker_id != ?
            )
-         ORDER BY c.last_message_at DESC`
+         ORDER BY COALESCE(c.is_default_group, 0) DESC, c.last_message_at DESC`
       )
-      .all(user.id, user.company_id, user.id, user.id);
+      .all(user.id, user.id, user.company_id, user.id, user.id);
     res.json({ chats });
     return;
   }
 
-  // Receptionists and Manager see all client_reception, workmate, and private job chats
+  // Receptionists and Manager
   const chats = db
     .prepare(
       `SELECT c.*, u.name AS client_name, u.phone AS client_phone, u.email AS client_email, u.avatar_url AS client_avatar_url,
               ci.title_en AS item_title_en, ci.title_rw AS item_title_rw, ci.image_url AS item_image_url,
+              (SELECT COUNT(*) FROM chat_participants cp WHERE cp.chat_id = c.id) AS participant_count,
               (SELECT COUNT(*) FROM messages m
-               WHERE m.chat_id = c.id AND m.deleted_at IS NULL AND (m.sender_id IS NULL OR m.sender_id != ?) AND m.read_at IS NULL) AS unread_count,
+               WHERE m.chat_id = c.id AND m.deleted_at IS NULL AND (m.sender_id IS NULL OR m.sender_id != ?)
+                 AND m.read_at IS NULL
+                 AND NOT EXISTS (
+                   SELECT 1 FROM message_read_receipts mrr WHERE mrr.message_id = m.id AND mrr.user_id = ? AND mrr.read_at IS NOT NULL
+                 )) AS unread_count,
               (SELECT m.body FROM messages m WHERE m.chat_id = c.id AND m.deleted_at IS NULL ORDER BY m.created_at DESC LIMIT 1) AS last_message_preview
        FROM chats c
        LEFT JOIN users u ON u.id = c.client_id
        LEFT JOIN catalog_items ci ON ci.id = c.catalog_item_id
-       WHERE c.company_id = ?
-       ORDER BY c.last_message_at DESC`
+       WHERE c.company_id = ? AND (? = 1 OR COALESCE(c.is_archived, 0) = 0)
+       ORDER BY COALESCE(c.is_default_group, 0) DESC, c.last_message_at DESC`
     )
-    .all(user.id, user.company_id);
+    .all(user.id, user.id, user.company_id, includeArchived ? 1 : 0);
   res.json({ chats });
 });
 
@@ -1049,6 +1267,15 @@ function loadEnrichedMessages(
      LEFT JOIN worker_categories wc ON wc.id = w.worker_category_id
      WHERE j.id = ?`
   );
+  const getReceiptCounts = db.prepare(
+    `SELECT COUNT(*) AS total_read FROM message_read_receipts WHERE message_id = ? AND read_at IS NOT NULL AND user_id != COALESCE(?, '')`
+  );
+  const partCountRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM chat_participants cp JOIN users u ON u.id = cp.user_id
+       WHERE cp.chat_id = ? AND u.deleted_at IS NULL`
+    )
+    .get(chatId) as { cnt: number };
 
   return rows.map((row) => {
     const attIds: string[] = JSON.parse(String(row.attachment_ids_json || '[]'));
@@ -1057,10 +1284,22 @@ function loadEnrichedMessages(
     if (row.job_card_id) {
       const rawJob = getJob.get(row.job_card_id) as Record<string, unknown> | undefined;
       if (rawJob) {
-        jobCard = sanitizeJobCardForUser(rawJob, user as never);
+        const compAttIds: string[] = JSON.parse(String(rawJob.completion_attachment_ids_json || '[]'));
+        const completion_attachments = compAttIds.map((id) => getAtt.get(id)).filter(Boolean);
+        jobCard = sanitizeJobCardForUser({ ...rawJob, completion_attachments }, user as never);
       }
     }
-    return { ...row, attachments, jobCard };
+    let receipt_summary: { total_recipients: number; read_count: number; delivered_count: number } | undefined;
+    if (user.role !== 'client' && partCountRow.cnt > 1) {
+      const rc = getReceiptCounts.get(row.id, row.sender_id || '') as { total_read: number };
+      const totalRec = Math.max(0, partCountRow.cnt - (row.sender_id ? 1 : 0));
+      receipt_summary = {
+        total_recipients: totalRec,
+        read_count: rc.total_read,
+        delivered_count: totalRec,
+      };
+    }
+    return { ...row, attachments, jobCard, receipt_summary };
   });
 }
 
@@ -1092,6 +1331,8 @@ app.post('/api/chats/:chatId/messages', requireAuth, (req: AuthedRequest, res) =
         client_id: string | null;
         job_card_id: string | null;
         is_private_job: number | null;
+        is_archived: number | null;
+        allow_worker_posts: number | null;
         first_client_message_at: number | null;
         first_reception_reply_at: number | null;
       }
@@ -1103,6 +1344,14 @@ app.post('/api/chats/:chatId/messages', requireAuth, (req: AuthedRequest, res) =
   }
   if (!canUserAccessChat(user, chat.id)) {
     res.status(403).json({ error: 'Access denied to post in this conversation.' });
+    return;
+  }
+  if (chat.is_archived === 1) {
+    res.status(403).json({ error: 'This group chat has been archived by the Manager and is read-only.' });
+    return;
+  }
+  if (user.role === 'worker' && chat.allow_worker_posts === 0) {
+    res.status(403).json({ error: 'Only Admin/Reception can post in this announcement group.' });
     return;
   }
 
@@ -1395,7 +1644,6 @@ app.get('/api/jobs', requireAuth, (req: AuthedRequest, res) => {
       )
       .all(user.company_id, user.id) as Record<string, unknown>[];
   } else if (user.role === 'worker') {
-    // Workers see ONLY job cards strictly assigned to them — never unassigned or other staff jobs
     rows = db
       .prepare(
         `SELECT j.*, w.name AS assigned_worker_name, wc.name AS assigned_worker_category
@@ -1421,7 +1669,20 @@ app.get('/api/jobs', requireAuth, (req: AuthedRequest, res) => {
       .all(user.company_id) as Record<string, unknown>[];
   }
 
-  const jobs = rows.map((row) => sanitizeJobCardForUser(row, user));
+  const getAtt = db.prepare(
+    'SELECT id, original_name, mime_type, size_bytes, attachment_kind, download_token, expires_at FROM attachments WHERE id = ?'
+  );
+  const jobs = rows.map((row) => {
+    const compAttIds: string[] = (() => {
+      try {
+        return JSON.parse(String(row.completion_attachment_ids_json || '[]'));
+      } catch {
+        return [];
+      }
+    })();
+    const completion_attachments = compAttIds.map((id) => getAtt.get(id)).filter(Boolean);
+    return sanitizeJobCardForUser({ ...row, completion_attachments }, user);
+  });
   res.json({ jobs });
 });
 
@@ -1429,13 +1690,18 @@ app.post('/api/jobs', requireAuth, requireRoles('receptionist', 'manager'), (req
   const user = req.authUser!;
   const {
     cardType,
+    serviceItemId,
     chatId,
     clientId,
     clientName,
     assignedWorkerId,
     jobDate,
+    deadlineDate,
     jobTitle,
     sizeSpec,
+    quantitySpec,
+    requirements,
+    priority,
     offeredTime,
     dueTime,
     description,
@@ -1451,29 +1717,36 @@ app.post('/api/jobs', requireAuth, requireRoles('receptionist', 'manager'), (req
     return;
   }
 
-  let assignedWorker: { id: string; name: string } | undefined;
-  if (assignedWorkerId) {
-    assignedWorker = db
-      .prepare(
-        "SELECT id, name FROM users WHERE id = ? AND company_id = ? AND role != 'client' AND deleted_at IS NULL"
-      )
-      .get(String(assignedWorkerId), user.company_id) as { id: string; name: string } | undefined;
-    if (!assignedWorker) {
-      res.status(404).json({ error: 'Selected employee was not found.' });
-      return;
-    }
+  if (!assignedWorkerId) {
+    res.status(400).json({ error: 'Select the assigned employee from the selected worker category.' });
+    return;
+  }
+
+  const assignedWorker = db
+    .prepare(
+      "SELECT id, name, role FROM users WHERE id = ? AND company_id = ? AND role != 'client' AND deleted_at IS NULL AND is_locked = 0"
+    )
+    .get(String(assignedWorkerId), user.company_id) as { id: string; name: string; role: string } | undefined;
+  if (!assignedWorker) {
+    res.status(400).json({ error: 'Assigned employee must be a valid active staff member (customers cannot be assigned).' });
+    return;
   }
 
   const resolvedType = ['design', 'photography', 'custom'].includes(cardType) ? cardType : 'design';
+  const resolvedPriority = ['low', 'normal', 'high', 'urgent'].includes(priority)
+    ? priority
+    : isUrgent
+    ? 'urgent'
+    : 'normal';
   const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM job_cards WHERE company_id = ?').get(user.company_id) as {
     cnt: number;
   };
-  const jobNumber = `${resolvedType === 'photography' ? 'PHO' : 'DES'}-${String(countRow.cnt + 101).padStart(4, '0')}`;
+  const jobNumber = `JC-${String(countRow.cnt + 1001).padStart(4, '0')}`;
 
   const agreed = Math.max(0, Number(agreedPriceRwf || 0));
   const paid = Math.max(0, Number(amountPaidRwf || 0));
   const balance = Math.max(0, agreed - paid);
-  const initialStatus = paid >= agreed && agreed > 0 ? 'Paid' : assignedWorker ? 'In progress' : 'Quoted';
+  const initialStatus = paid >= agreed && agreed > 0 ? 'Paid' : 'Assigned';
 
   const company = db
     .prepare('SELECT momo_pay_code FROM companies WHERE id = ?')
@@ -1481,20 +1754,15 @@ app.post('/api/jobs', requireAuth, requireRoles('receptionist', 'manager'), (req
 
   const now = Date.now();
   const jobId = generateId('job');
-  // Automatically provision a strictly isolated private job chat for this job & assigned worker
   const privateJobChatId = generateId('cht');
-  const privateChatTitle = assignedWorker
-    ? `${jobNumber} · ${assignedWorker.name.split(' ')[0]} — ${String(jobTitle).trim()}`
-    : `${jobNumber} · Unassigned Brief — ${String(jobTitle).trim()}`;
+  const privateChatTitle = `${jobNumber} · ${assignedWorker.name.split(' ')[0]} — ${String(jobTitle).trim()}`;
 
   const supervisors = db
     .prepare("SELECT id FROM users WHERE company_id = ? AND role IN ('receptionist', 'manager') AND deleted_at IS NULL")
     .all(user.company_id) as { id: string }[];
   const participantIds = new Set<string>(supervisors.map((s) => s.id));
   participantIds.add(user.id);
-  if (assignedWorker) {
-    participantIds.add(assignedWorker.id);
-  }
+  participantIds.add(assignedWorker.id);
 
   const extraAttIds: string[] = Array.isArray(forwardAttachmentIds)
     ? forwardAttachmentIds.slice(0, 50).map(String)
@@ -1516,27 +1784,32 @@ app.post('/api/jobs', requireAuth, requireRoles('receptionist', 'manager'), (req
 
     db.prepare(`
       INSERT INTO job_cards (
-        id, company_id, job_number, card_type, chat_id, workmate_chat_id, client_id, client_name,
-        receptionist_id, assigned_worker_id, status, is_urgent, job_date, job_title, size_spec,
-        offered_time, due_time, description, photo_count, agreed_price_rwf, amount_paid_rwf,
-        balance_rwf, payment_code, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        id, company_id, job_number, card_type, service_item_id, chat_id, workmate_chat_id, client_id, client_name,
+        receptionist_id, assigned_worker_id, status, is_urgent, priority, job_date, deadline_date, job_title,
+        size_spec, quantity_spec, requirements, offered_time, due_time, description, photo_count,
+        agreed_price_rwf, amount_paid_rwf, balance_rwf, payment_code, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       jobId,
       user.company_id,
       jobNumber,
       resolvedType,
+      serviceItemId ? String(serviceItemId).trim() : null,
       chatId || null,
       privateJobChatId,
       clientId || null,
       String(clientName).trim(),
       user.id,
-      assignedWorker?.id || null,
+      assignedWorker.id,
       initialStatus,
-      isUrgent ? 1 : 0,
+      isUrgent || resolvedPriority === 'urgent' ? 1 : 0,
+      resolvedPriority,
       String(jobDate).trim(),
+      deadlineDate ? String(deadlineDate).trim() : String(jobDate).trim(),
       String(jobTitle).trim(),
       sizeSpec ? String(sizeSpec).trim() : null,
+      quantitySpec ? String(quantitySpec).trim() : null,
+      requirements ? String(requirements).trim() : null,
       offeredTime ? String(offeredTime).trim() : null,
       dueTime ? String(dueTime).trim() : null,
       description ? String(description).trim() : null,
@@ -1548,7 +1821,6 @@ app.post('/api/jobs', requireAuth, requireRoles('receptionist', 'manager'), (req
       now
     );
 
-    // Clone forwarded attachment tokens scoped to this private job chat so the assigned worker can access them securely
     const clonedAttIds: string[] = [];
     if (extraAttIds.length > 0) {
       const getAtt = db.prepare('SELECT * FROM attachments WHERE id = ? AND company_id = ?');
@@ -1581,7 +1853,6 @@ app.post('/api/jobs', requireAuth, requireRoles('receptionist', 'manager'), (req
       }
     }
 
-    // Send Job Card directly inside the assigned worker's private job chat
     const msgId = generateId('msg');
     db.prepare(`
       INSERT INTO messages (
@@ -1622,7 +1893,6 @@ app.post('/api/jobs', requireAuth, requireRoles('receptionist', 'manager'), (req
       );
     }
 
-    // Post a clean client-safe confirmation inside the linked client chat (no worker private notes/other employee names)
     if (chatId) {
       db.prepare(`
         INSERT INTO messages (
@@ -1636,56 +1906,51 @@ app.post('/api/jobs', requireAuth, requireRoles('receptionist', 'manager'), (req
         user.id,
         user.name,
         user.role,
-        `✓ Order Confirmed: Job Card ${jobNumber} (${String(jobTitle).trim()}) has been created and queued for production.`,
+        `✓ Order Confirmed: Job Card ${jobNumber} (${String(jobTitle).trim()}) has been created and assigned for production.`,
         now,
         now
       );
       db.prepare('UPDATE chats SET last_message_at = ? WHERE id = ?').run(now, chatId);
     }
 
-    // Deliver notification strictly to the assigned employee only
-    if (assignedWorker) {
-      db.prepare(`
-        INSERT INTO notifications (id, company_id, user_id, kind, title, body, link_chat_id, link_job_id, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        generateId('ntf'),
-        user.company_id,
-        assignedWorker.id,
-        isUrgent ? 'urgent_job' : 'job_assigned',
-        isUrgent ? `URGENT Job Assigned: ${jobNumber}` : `New Private Job Card: ${jobNumber}`,
-        `${String(jobTitle).trim()} · Due ${dueTime || jobDate}`,
-        privateJobChatId,
-        jobId,
-        now
-      );
-    }
+    db.prepare(`
+      INSERT INTO notifications (id, company_id, user_id, kind, title, body, link_chat_id, link_job_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      generateId('ntf'),
+      user.company_id,
+      assignedWorker.id,
+      isUrgent || resolvedPriority === 'urgent' ? 'urgent_job' : 'job_assigned',
+      isUrgent || resolvedPriority === 'urgent' ? `URGENT Job Assigned: ${jobNumber}` : `New Private Job Card: ${jobNumber}`,
+      `${String(jobTitle).trim()} · Due ${dueTime || deadlineDate || jobDate}`,
+      privateJobChatId,
+      jobId,
+      now
+    );
   });
 
   tx();
 
   const rawJob = db
     .prepare(
-      `SELECT j.*, w.name AS assigned_worker_name, wc.name AS assigned_worker_category
+      `SELECT j.*, w.name AS assigned_worker_name, wc.name AS assigned_worker_category,
+              r.name AS receptionist_name
        FROM job_cards j
        LEFT JOIN users w ON w.id = j.assigned_worker_id
        LEFT JOIN worker_categories wc ON wc.id = w.worker_category_id
+       LEFT JOIN users r ON r.id = j.receptionist_id
        WHERE j.id = ?`
     )
     .get(jobId) as Record<string, unknown> & { company_id: string; client_id?: string | null; assigned_worker_id?: string | null };
 
   const createdPrivateChat = db.prepare('SELECT * FROM chats WHERE id = ?').get(privateJobChatId);
 
-  // Scoped broadcasts ONLY to receptionists, managers, and the single assigned employee
   broadcastToUsers(user.company_id, Array.from(participantIds), 'chat:created', { chat: createdPrivateChat });
   broadcastJobEvent(user.company_id, rawJob, 'job:created');
-
-  if (assignedWorker) {
-    broadcastToUsers(user.company_id, [assignedWorker.id], 'notification:new', {
-      title: isUrgent ? `URGENT Job Assigned: ${jobNumber}` : `New Job Card: ${jobNumber}`,
-      chatId: privateJobChatId,
-    });
-  }
+  broadcastToUsers(user.company_id, [assignedWorker.id], 'notification:new', {
+    title: isUrgent ? `URGENT Job Assigned: ${jobNumber}` : `New Job Card: ${jobNumber}`,
+    chatId: privateJobChatId,
+  });
 
   const workmateMsgs = loadEnrichedMessages(privateJobChatId, { role: 'worker' });
   for (const m of workmateMsgs) {
@@ -1736,9 +2001,9 @@ app.patch('/api/jobs/:jobId', requireAuth, requireRoles('receptionist', 'manager
     description,
   } = req.body || {};
 
-  // Workers can only update status (e.g. In progress, Client review) or photo_count on assigned cards
+  // Workers can update progress statuses on assigned cards
   if (user.role === 'worker') {
-    const allowedWorkerStatus = ['In progress', 'Client review', 'Finished'];
+    const allowedWorkerStatus = ['Assigned', 'In progress', 'Client review', 'Awaiting Approval', 'Finished'];
     if (status && !allowedWorkerStatus.includes(status)) {
       res.status(403).json({ error: 'Workers cannot set this job status.' });
       return;
@@ -1771,7 +2036,7 @@ app.patch('/api/jobs/:jobId', requireAuth, requireRoles('receptionist', 'manager
         size_spec = COALESCE(?, size_spec),
         due_time = COALESCE(?, due_time),
         description = COALESCE(?, description),
-        finished_at = CASE WHEN ? = 'Finished' AND finished_at IS NULL THEN ? ELSE finished_at END,
+        finished_at = CASE WHEN ? IN ('Finished', 'Approved', 'Awaiting Approval') AND finished_at IS NULL THEN ? ELSE finished_at END,
         edited_at = ?
       WHERE id = ?
     `).run(
@@ -1791,7 +2056,6 @@ app.patch('/api/jobs/:jobId', requireAuth, requireRoles('receptionist', 'manager
       job.id
     );
 
-    // Keep private job chat participant synced if manager/receptionist reassigns worker
     if (user.role !== 'worker' && assignedWorkerId && job.workmate_chat_id) {
       db.prepare('INSERT OR IGNORE INTO chat_participants (chat_id, user_id, joined_at) VALUES (?, ?, ?)').run(
         String(job.workmate_chat_id),
@@ -1822,7 +2086,226 @@ app.patch('/api/jobs/:jobId', requireAuth, requireRoles('receptionist', 'manager
   res.json({ job: sanitizeJobCardForUser(updatedRaw, user) });
 });
 
-// Worker ticks a job as finished -> appears in private job chat + notifies reception
+// Worker marks job card as completed / submits for Reception Approval (Change 03.4, 03.5, 03.6)
+app.post('/api/jobs/:jobId/complete', requireAuth, requireRoles('worker', 'receptionist', 'manager'), (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const job = db
+    .prepare('SELECT * FROM job_cards WHERE id = ? AND company_id = ?')
+    .get(req.params.jobId, user.company_id) as
+    | (Record<string, unknown> & { company_id: string; client_id: string | null; assigned_worker_id: string | null })
+    | undefined;
+
+  if (!job) {
+    res.status(404).json({ error: 'Job card not found.' });
+    return;
+  }
+  if (!canUserAccessJob(user, job)) {
+    res.status(403).json({ error: 'Only the assigned worker or supervisor can submit completion for this job card.' });
+    return;
+  }
+
+  if (['Awaiting Approval', 'Approved', 'Finished', 'Printed', 'Delivered'].includes(String(job.status))) {
+    res.status(409).json({ error: `Job card ${job.job_number} is already ${job.status}.` });
+    return;
+  }
+
+  const { completionNotes, completionAttachmentIds } = req.body || {};
+  const cleanNotes = typeof completionNotes === 'string' ? completionNotes.trim() : '';
+  const attIds: string[] = Array.isArray(completionAttachmentIds) ? completionAttachmentIds.slice(0, 30).map(String) : [];
+
+  const now = Date.now();
+  const targetChatId = String(job.workmate_chat_id || 'chat_workmate_general');
+  const msgId = generateId('msg');
+
+  const tx = db.transaction(() => {
+    db.prepare(`
+      UPDATE job_cards SET
+        status = 'Awaiting Approval',
+        review_status = 'pending',
+        completed_by_id = ?,
+        completion_notes = COALESCE(NULLIF(?, ''), completion_notes),
+        completion_attachment_ids_json = CASE WHEN ? > 0 THEN ? ELSE completion_attachment_ids_json END,
+        finished_at = ?,
+        edited_at = ?
+      WHERE id = ?
+    `).run(user.id, cleanNotes, attIds.length, JSON.stringify(attIds), now, now, job.id);
+
+    const bodyMsg = `✓ SUBMITTED FOR APPROVAL: ${job.job_number} (${job.job_title}) completed by ${user.name}.${cleanNotes ? ` Note: ${cleanNotes}` : ''}`;
+    db.prepare(`
+      INSERT INTO messages (
+        id, company_id, chat_id, sender_id, sender_name, sender_role,
+        message_type, body, attachment_ids_json, job_card_id, delivered_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'system_notice', ?, ?, ?, ?, ?)
+    `).run(msgId, user.company_id, targetChatId, user.id, user.name, user.role, bodyMsg, JSON.stringify(attIds), job.id, now, now);
+
+    db.prepare('UPDATE chats SET last_message_at = ? WHERE id = ?').run(now, targetChatId);
+
+    const receptionists = db
+      .prepare("SELECT id FROM users WHERE company_id = ? AND role IN ('receptionist', 'manager') AND deleted_at IS NULL")
+      .all(user.company_id) as { id: string }[];
+    const insertNotif = db.prepare(`
+      INSERT INTO notifications (id, company_id, user_id, kind, title, body, link_chat_id, link_job_id, created_at)
+      VALUES (?, ?, ?, 'job_finished', ?, ?, ?, ?, ?)
+    `);
+    for (const r of receptionists) {
+      insertNotif.run(
+        generateId('ntf'),
+        user.company_id,
+        r.id,
+        `Job Completed · Awaiting Approval: ${job.job_number}`,
+        `${user.name} completed "${job.job_title}"${cleanNotes ? ` — ${cleanNotes}` : ''}`,
+        targetChatId,
+        job.id,
+        now
+      );
+    }
+
+    db.prepare(`
+      INSERT INTO job_card_audit_logs (id, company_id, job_card_id, actor_id, actor_name, action, changes_json, created_at)
+      VALUES (?, ?, ?, ?, ?, 'complete_submit', ?, ?)
+    `).run(generateId('jaud'), user.company_id, job.id, user.id, user.name, JSON.stringify({ cleanNotes, attCount: attIds.length }), now);
+  });
+
+  tx();
+
+  const updatedRaw = db
+    .prepare(
+      `SELECT j.*, w.name AS assigned_worker_name, wc.name AS assigned_worker_category
+       FROM job_cards j
+       LEFT JOIN users w ON w.id = j.assigned_worker_id
+       LEFT JOIN worker_categories wc ON wc.id = w.worker_category_id
+       WHERE j.id = ?`
+    )
+    .get(job.id) as Record<string, unknown> & { company_id: string; client_id?: string | null; assigned_worker_id?: string | null };
+
+  broadcastJobEvent(user.company_id, updatedRaw, 'job:updated');
+  const enrichedMsg = loadEnrichedMessages(targetChatId, { role: 'receptionist' }).find((m) => m.id === msgId);
+  if (enrichedMsg) {
+    broadcastChatEvent(user.company_id, targetChatId, 'message:new', { message: enrichedMsg });
+  }
+  const supIds = (
+    db.prepare("SELECT id FROM users WHERE company_id = ? AND role IN ('receptionist', 'manager') AND deleted_at IS NULL").all(user.company_id) as {
+      id: string;
+    }[]
+  ).map((x) => x.id);
+  broadcastToUsers(user.company_id, supIds, 'notification:new', {
+    kind: 'job_finished',
+    title: `Job Completed: ${job.job_number}`,
+    chatId: targetChatId,
+    jobId: job.id,
+  });
+
+  res.json({ job: sanitizeJobCardForUser(updatedRaw, user) });
+});
+
+// Receptionist / Manager reviews worker completion (Approve / Request Corrections / Mark Delivered)
+app.post('/api/jobs/:jobId/review', requireAuth, requireRoles('receptionist', 'manager'), (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const job = db
+    .prepare('SELECT * FROM job_cards WHERE id = ? AND company_id = ?')
+    .get(req.params.jobId, user.company_id) as
+    | (Record<string, unknown> & { company_id: string; assigned_worker_id: string | null })
+    | undefined;
+
+  if (!job) {
+    res.status(404).json({ error: 'Job card not found.' });
+    return;
+  }
+
+  const { decision, reviewNotes } = req.body || {};
+  const cleanNotes = typeof reviewNotes === 'string' ? reviewNotes.trim() : '';
+  if (decision === 'request_corrections' && cleanNotes.length < 3) {
+    res.status(400).json({ error: 'Provide clear instructions when requesting corrections.' });
+    return;
+  }
+
+  let nextStatus = 'Approved';
+  let nextReviewStatus = 'approved';
+  let noticeBody = `✓ APPROVED: ${job.job_number} (${job.job_title}) approved by ${user.name}.`;
+
+  if (decision === 'request_corrections') {
+    nextStatus = 'Needs Corrections';
+    nextReviewStatus = 'corrections_requested';
+    noticeBody = `↻ CORRECTIONS REQUESTED: ${job.job_number} by ${user.name} — ${cleanNotes}`;
+  } else if (decision === 'deliver') {
+    nextStatus = 'Delivered';
+    nextReviewStatus = 'approved';
+    noticeBody = `✓ DELIVERED TO CUSTOMER: ${job.job_number} (${job.job_title}) marked Delivered by ${user.name}.`;
+  }
+
+  const now = Date.now();
+  const targetChatId = String(job.workmate_chat_id || 'chat_workmate_general');
+  const msgId = generateId('msg');
+
+  const tx = db.transaction(() => {
+    db.prepare(`
+      UPDATE job_cards SET
+        status = ?,
+        review_status = ?,
+        reviewed_by_id = ?,
+        reviewed_at = ?,
+        review_notes = COALESCE(NULLIF(?, ''), review_notes),
+        edited_at = ?
+      WHERE id = ?
+    `).run(nextStatus, nextReviewStatus, user.id, now, cleanNotes, now, job.id);
+
+    db.prepare(`
+      INSERT INTO messages (
+        id, company_id, chat_id, sender_id, sender_name, sender_role,
+        message_type, body, job_card_id, delivered_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'system_notice', ?, ?, ?, ?)
+    `).run(msgId, user.company_id, targetChatId, user.id, user.name, user.role, noticeBody, job.id, now, now);
+
+    db.prepare('UPDATE chats SET last_message_at = ? WHERE id = ?').run(now, targetChatId);
+
+    if (job.assigned_worker_id) {
+      db.prepare(`
+        INSERT INTO notifications (id, company_id, user_id, kind, title, body, link_chat_id, link_job_id, created_at)
+        VALUES (?, ?, ?, 'job_review', ?, ?, ?, ?, ?)
+      `).run(
+        generateId('ntf'),
+        user.company_id,
+        job.assigned_worker_id,
+        decision === 'request_corrections' ? `Corrections Requested: ${job.job_number}` : `Job ${nextStatus}: ${job.job_number}`,
+        cleanNotes || `${user.name} updated status to ${nextStatus}.`,
+        targetChatId,
+        job.id,
+        now
+      );
+    }
+
+    db.prepare(`
+      INSERT INTO job_card_audit_logs (id, company_id, job_card_id, actor_id, actor_name, action, changes_json, created_at)
+      VALUES (?, ?, ?, ?, ?, 'review', ?, ?)
+    `).run(generateId('jaud'), user.company_id, job.id, user.id, user.name, JSON.stringify({ decision, cleanNotes }), now);
+  });
+
+  tx();
+
+  const updatedRaw = db
+    .prepare(
+      `SELECT j.*, w.name AS assigned_worker_name, wc.name AS assigned_worker_category
+       FROM job_cards j
+       LEFT JOIN users w ON w.id = j.assigned_worker_id
+       LEFT JOIN worker_categories wc ON wc.id = w.worker_category_id
+       WHERE j.id = ?`
+    )
+    .get(job.id) as Record<string, unknown> & { company_id: string; client_id?: string | null; assigned_worker_id?: string | null };
+
+  broadcastJobEvent(user.company_id, updatedRaw, 'job:updated');
+  const msg = db.prepare('SELECT * FROM messages WHERE id = ?').get(msgId);
+  broadcastChatEvent(user.company_id, targetChatId, 'message:new', { message: msg });
+  if (job.assigned_worker_id) {
+    broadcastToUsers(user.company_id, [String(job.assigned_worker_id)], 'notification:new', {
+      title: `Job ${nextStatus}: ${job.job_number}`,
+      chatId: targetChatId,
+      jobId: job.id,
+    });
+  }
+  res.json({ job: sanitizeJobCardForUser(updatedRaw, user) });
+});
+
+// Backward-compatible quick completion endpoint
 app.post('/api/jobs/:jobId/tick-finished', requireAuth, requireRoles('worker', 'receptionist', 'manager'), (req: AuthedRequest, res) => {
   const user = req.authUser!;
   const job = db
@@ -1839,13 +2322,22 @@ app.post('/api/jobs/:jobId/tick-finished', requireAuth, requireRoles('worker', '
     res.status(403).json({ error: 'This job card is assigned to another worker.' });
     return;
   }
+  if (['Awaiting Approval', 'Approved', 'Finished', 'Printed', 'Delivered'].includes(String(job.status))) {
+    res.status(409).json({ error: `Job card ${job.job_number} is already ${job.status}.` });
+    return;
+  }
 
   const now = Date.now();
   const targetChatId = String(job.workmate_chat_id || 'chat_workmate_general');
   const msgId = generateId('msg');
 
   const tx = db.transaction(() => {
-    db.prepare(`UPDATE job_cards SET status = 'Finished', finished_at = ?, edited_at = ? WHERE id = ?`).run(now, now, job.id);
+    db.prepare(`UPDATE job_cards SET status = 'Awaiting Approval', review_status = 'pending', completed_by_id = ?, finished_at = ?, edited_at = ? WHERE id = ?`).run(
+      user.id,
+      now,
+      now,
+      job.id
+    );
 
     db.prepare(`
       INSERT INTO messages (
@@ -1859,7 +2351,7 @@ app.post('/api/jobs/:jobId/tick-finished', requireAuth, requireRoles('worker', '
       user.id,
       user.name,
       user.role,
-      `✓ FINISHED: ${job.job_number} (${job.job_title}) marked complete by ${user.name}.`,
+      `✓ FINISHED & AWAITING APPROVAL: ${job.job_number} (${job.job_title}) marked complete by ${user.name}.`,
       job.id,
       now,
       now
@@ -1878,8 +2370,8 @@ app.post('/api/jobs/:jobId/tick-finished', requireAuth, requireRoles('worker', '
         generateId('ntf'),
         user.company_id,
         r.id,
-        `✓ Job Finished: ${job.job_number}`,
-        `${user.name} ticked "${job.job_title}" as finished.`,
+        `✓ Job Completed: ${job.job_number}`,
+        `${user.name} completed "${job.job_title}" — awaiting reception approval.`,
         targetChatId,
         job.id,
         now
@@ -2223,8 +2715,10 @@ app.post('/api/notifications/read-all', requireAuth, (req: AuthedRequest, res) =
   registerMessagingRoutes(app);
   // Register private chunked upload & 3-month file download routes
   registerUploadRoutes(app);
-  // Register Stage 2 routes (Field Entries, Daily Reports, System Manager Analytics & Controls)
+  // Register Stage 2 routes (Field Entries, Daily Reports, Studio Transactions, Analytics & Website Studio)
   registerStage2Routes(app);
+  // Register Account Security, Sessions, Passkeys, Recovery & Admin Audit Monitor routes
+  registerSecurityRoutes(app);
 
 // Ensure unknown /api/* routes return JSON 404 instead of falling through to SPA HTML
 app.all('/api/*', (_req, res) => {

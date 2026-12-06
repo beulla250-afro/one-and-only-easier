@@ -1,20 +1,34 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
   ChevronLeft,
   ChevronRight,
+  Clock,
+  ExternalLink,
   Globe,
   Layers,
+  Mail,
+  MapPin,
   MessageSquare,
   Moon,
+  Phone,
   Sparkles,
   Sun,
   User,
   X,
 } from 'lucide-react';
 import { copy } from '../lib/i18n';
-import type { CatalogItem, CompanyInfo, Language, PromotionItem, UserProfile } from '../types';
+import type {
+  CatalogItem,
+  CompanyInfo,
+  Language,
+  PromotionAnimationConfig,
+  PromotionItem,
+  PromotionStyleConfig,
+  UserProfile,
+  WebsiteConfig,
+} from '../types';
 import { CompanyLogo } from './CompanyLogo';
 
 interface PublicStorefrontProps {
@@ -31,19 +45,29 @@ interface PublicStorefrontProps {
   onLogout: () => void;
 }
 
-interface PromoSlide {
-  id: string;
-  eyebrowEn: string;
-  eyebrowRw: string;
-  headlineEn: string;
-  headlineRw: string;
-  highlightEn: string;
-  highlightRw: string;
-  announcementEn: string;
-  announcementRw: string;
-  imageUrl: string;
-  targetDepartment: 'design' | 'studio';
-}
+const DEFAULT_STYLE: PromotionStyleConfig = {
+  layout: 'editorial',
+  bgColor: '#6D0D13',
+  textColor: '#ECFDF5',
+  accentColor: '#F97316',
+  fontScale: 'normal',
+  imagePosition: 'right',
+  textAlign: 'center',
+  cornerRadius: 'rounded',
+};
+
+const DEFAULT_ANIM: PromotionAnimationConfig = {
+  preset: 'crossfade',
+  autoplay: true,
+  durationMs: 6500,
+  transitionMs: 450,
+  expandOnHover: true,
+  expandOnClick: true,
+  advanceOnHover: false,
+  pauseWhileReading: true,
+  showControls: true,
+  showIndicators: true,
+};
 
 const FALLBACK_PROMO: PromotionItem = {
   id: 'default-promo',
@@ -54,14 +78,36 @@ const FALLBACK_PROMO: PromotionItem = {
   highlight_text: '10%',
   announcement_en: 'Active Promo: 10% December Discount on Design Products & Studio Cinematography',
   announcement_rw: 'Poromosiyo Iriho: Igabanywa rya 10% ku Bishushanyo no Gufata Amashusho muri Studio',
+  full_description_en:
+    'Enjoy seasonal savings on custom corporate branding, large-format banners, event photography, and 4K studio productions at ONE AND ONLY DESIGNERS GROUP LTD in Tyazo City.',
+  full_description_rw:
+    'Bonera inyungu ku gishushanyo cy’ibikorwa, ibyapa binini, gufotora ibirori n’amashusho ya 4K muri ONE AND ONLY DESIGNERS GROUP LTD i Tyazo.',
   cta_label_en: 'BOOK NOW',
   cta_label_rw: 'FATA GAHUNDA',
+  cta_destination: 'department',
+  cta_target_value: 'studio',
   banner_image_url: '/src/assets/images/service_portrait_studio_1796496174337.jpg',
   target_department: 'studio',
   is_active: 1,
   sort_order: 1,
+  style_config: DEFAULT_STYLE,
+  animation_config: DEFAULT_ANIM,
   created_at: 0,
 };
+
+function sanitizeExternalHref(url: string | undefined | null): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (/^(https?:\/\/|tel:|mailto:|\/)/i.test(trimmed)) return trimmed;
+  return null;
+}
+
+function buildWhatsAppHref(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const digits = raw.replace(/[^0-9]/g, '');
+  if (!digits) return null;
+  return `https://wa.me/${digits}`;
+}
 
 export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   company,
@@ -81,12 +127,26 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   const [activeView, setActiveView] = useState<'overview' | 'design' | 'studio'>('overview');
   const [promoIdx, setPromoIdx] = useState(0);
   const [promoPaused, setPromoPaused] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState(false);
   const [selectedItem, setSelectedItem] = useState<CatalogItem | null>(null);
+  const [expandedPromo, setExpandedPromo] = useState<PromotionItem | null>(null);
+  const [legalModal, setLegalModal] = useState<'privacy' | 'terms' | null>(null);
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
   const sectionRef = useRef<HTMLDivElement | null>(null);
+  const touchStartX = useRef<number | null>(null);
 
   const brandName = company?.name || 'ONE AND ONLY DESIGNERS GROUP LTD';
-  const slides = promotions.length > 0 ? promotions : [FALLBACK_PROMO];
+  const slides = useMemo(() => (promotions.length > 0 ? promotions : [FALLBACK_PROMO]), [promotions]);
+
+  useEffect(() => {
+    const mq = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    if (mq) {
+      setReducedMotion(mq.matches);
+      const handler = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
+      mq.addEventListener?.('change', handler);
+      return () => mq.removeEventListener?.('change', handler);
+    }
+  }, []);
 
   useEffect(() => {
     if (promoIdx >= slides.length) {
@@ -94,19 +154,37 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     }
   }, [slides.length, promoIdx]);
 
-  // Auto-advance promotional carousel every 6s unless hovered
+  const currentSlide = slides[promoIdx % slides.length] || FALLBACK_PROMO;
+  const slideStyle: PromotionStyleConfig = { ...DEFAULT_STYLE, ...(currentSlide.style_config || {}) };
+  const slideAnim: PromotionAnimationConfig = { ...DEFAULT_ANIM, ...(currentSlide.animation_config || {}) };
+
   useEffect(() => {
-    if (promoPaused || slides.length <= 1) return;
+    if (reducedMotion || !slideAnim.autoplay || (slideAnim.pauseWhileReading && promoPaused) || slides.length <= 1) {
+      return;
+    }
+    const ms = Math.max(2000, Math.min(20000, Number(slideAnim.durationMs || 6500)));
     const timer = window.setInterval(() => {
       setPromoIdx((prev) => (prev + 1) % slides.length);
-    }, 6000);
+    }, ms);
     return () => window.clearInterval(timer);
-  }, [promoPaused, slides.length]);
+  }, [reducedMotion, slideAnim.autoplay, slideAnim.durationMs, slideAnim.pauseWhileReading, promoPaused, slides.length]);
 
-  const currentSlide = slides[promoIdx % slides.length] || FALLBACK_PROMO;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedItem(null);
+        setExpandedPromo(null);
+        setLegalModal(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
   const designCoverUrl = company?.design_cover_url || '/src/assets/images/service_graphic_branding_1796496175519.jpg';
   const cinemaCoverUrl = company?.cinema_cover_url || '/src/assets/images/service_event_photography_1796496175557.jpg';
   const locationLabel = company?.location || 'RWANDA - WEST PROVINCE - NYAMASHEKE DISTRICT - TYAZO CITY';
+  const websiteCfg: Partial<WebsiteConfig> = company?.website_config || {};
 
   const designItems = catalog.filter((item) => item.department === 'design');
   const cinemaItems = catalog.filter((item) => item.department === 'studio');
@@ -125,39 +203,135 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     onOpenWorkspace();
   };
 
-  const handleBookNowFromPromo = () => {
-    const matchingItem =
-      catalog.find((i) => i.department === currentSlide.target_department) || catalog[0] || undefined;
-    if (!user) {
-      onOpenAuth('client', matchingItem);
-      return;
-    }
-    if (user.role === 'client' && matchingItem) {
-      onOrderItem(matchingItem);
-      return;
-    }
-    onOpenWorkspace();
-  };
-
   const navigateToCategory = (target: 'overview' | 'design' | 'studio') => {
     setActiveView(target);
-    // Smooth scroll directly to the content section just below the preserved header + promo banner
     window.requestAnimationFrame(() => {
-      sectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      sectionRef.current?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'nearest' });
     });
   };
 
-  const bgMain = darkTheme
-    ? 'bg-[#041812] text-stone-100'
-    : 'bg-[#F3F8F5] text-[#0D1E17]';
+  const handlePromoCtaAction = (slide: PromotionItem, openOrderDirect = false) => {
+    const dest = slide.cta_destination || 'department';
+    const val = (slide.cta_target_value || '').trim();
 
+    if (dest === 'direct_chat') {
+      setExpandedPromo(null);
+      onDirectContact();
+      return;
+    }
+    if (dest === 'catalog_item' && val) {
+      const found = catalog.find((c) => c.id === val || c.slug === val);
+      if (found) {
+        setExpandedPromo(null);
+        if (openOrderDirect) {
+          handleOrderClick(found);
+        } else {
+          setSelectedItem(found);
+        }
+        return;
+      }
+    }
+    if (dest === 'url' && val) {
+      if (val.startsWith('#')) {
+        setExpandedPromo(null);
+        if (val === '#design') navigateToCategory('design');
+        else if (val === '#cinema' || val === '#studio') navigateToCategory('studio');
+        else document.querySelector(val)?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' });
+        return;
+      }
+      const safe = sanitizeExternalHref(val);
+      if (safe) {
+        setExpandedPromo(null);
+        window.location.href = safe;
+        return;
+      }
+    }
+
+    // Default: department navigation or direct booking
+    setExpandedPromo(null);
+    if (openOrderDirect) {
+      const matchingItem = catalog.find((i) => i.department === slide.target_department) || catalog[0] || undefined;
+      if (!user) {
+        onOpenAuth('client', matchingItem);
+        return;
+      }
+      if (user.role === 'client' && matchingItem) {
+        onOrderItem(matchingItem);
+        return;
+      }
+      onOpenWorkspace();
+      return;
+    }
+    const targetDept = val === 'design' || val === 'studio' ? val : slide.target_department;
+    navigateToCategory(targetDept);
+  };
+
+  const bgMain = darkTheme ? 'bg-[#041812] text-stone-100' : 'bg-[#F3F8F5] text-[#0D1E17]';
   const headerSurface = darkTheme
     ? 'border-white/25 bg-[#041812]/92 text-stone-100'
     : 'border-emerald-900/15 bg-white/95 text-[#0D1E17]';
 
+  const cornerCls =
+    slideStyle.cornerRadius === 'sharp'
+      ? 'rounded-lg'
+      : slideStyle.cornerRadius === 'soft'
+      ? 'rounded-[34px]'
+      : 'rounded-[26px]';
+
+  const headlineSizeCls =
+    slideStyle.fontScale === 'compact'
+      ? 'text-xl sm:text-3xl'
+      : slideStyle.fontScale === 'large'
+      ? 'text-3xl sm:text-5xl'
+      : 'text-2xl sm:text-4xl';
+
+  const animDurationStyle = {
+    transitionDuration: reducedMotion ? '0ms' : `${slideAnim.transitionMs || 450}ms`,
+  };
+
+  const footerDesc =
+    lang === 'rw'
+      ? websiteCfg.description_rw || websiteCfg.about_rw || t.aboutBody
+      : websiteCfg.description_en || websiteCfg.about_en || t.aboutBody;
+  const footerVision = lang === 'rw' ? websiteCfg.vision_rw : websiteCfg.vision_en;
+  const footerMission = lang === 'rw' ? websiteCfg.mission_rw : websiteCfg.mission_en;
+  const contactPhone = websiteCfg.phone || company?.fallback_phone || '';
+  const contactWhatsapp = websiteCfg.whatsapp || contactPhone;
+  const whatsappHref = buildWhatsAppHref(contactWhatsapp);
+  const contactEmail = websiteCfg.email || '';
+  const contactAddress = websiteCfg.address || locationLabel;
+  const mapsHref = sanitizeExternalHref(websiteCfg.maps_url);
+  const openingHours = websiteCfg.opening_hours || '';
+  const workingDays = websiteCfg.working_days || '';
+  const quickLinks = (websiteCfg.quick_links || []).filter((l) => l.label_en || l.label_rw);
+  const socialLinks = (websiteCfg.social_links || []).filter((s) => sanitizeExternalHref(s.url));
+  const copyrightLine =
+    websiteCfg.legal_copyright || `© ${new Date().getFullYear()} ${brandName}. All rights reserved.`;
+
+  const handleFooterNavClick = (target: string) => {
+    if (target === '#design') {
+      navigateToCategory('design');
+      return;
+    }
+    if (target === '#cinema' || target === '#studio') {
+      navigateToCategory('studio');
+      return;
+    }
+    if (target === '#top' || target === '#overview') {
+      navigateToCategory('overview');
+      window.scrollTo({ top: 0, behavior: reducedMotion ? 'auto' : 'smooth' });
+      return;
+    }
+    if (target.startsWith('#')) {
+      document.querySelector(target)?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' });
+      return;
+    }
+    const safe = sanitizeExternalHref(target);
+    if (safe) window.location.href = safe;
+  };
+
   return (
-    <div className={`min-h-screen relative transition-colors duration-300 ${bgMain}`}>
-      {/* Deep Forest-Emerald Atmospheric Radial Background Glow (matching attached PDF) */}
+    <div id="top" className={`min-h-screen relative transition-colors duration-300 ${bgMain}`}>
       {darkTheme && (
         <div
           aria-hidden="true"
@@ -168,7 +342,6 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       {/* 1. STICKY HEADER — Consistently visible across all category interactions */}
       <header className={`sticky top-0 z-40 border-b backdrop-blur-md transition-colors duration-300 ${headerSurface}`}>
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-3 sm:px-6">
-          {/* Left: Company Logo + Full Company Title */}
           <button
             type="button"
             onClick={() => navigateToCategory('overview')}
@@ -189,9 +362,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             </div>
           </button>
 
-          {/* Right: Language Toggle, Theme Sun/Moon Icon, Account / Login Icon */}
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            {/* Bilingual Toggle */}
             <div
               className={`flex items-center rounded-lg border p-0.5 text-xs ${
                 darkTheme ? 'border-white/15 bg-white/[0.04]' : 'border-emerald-900/15 bg-emerald-950/5'
@@ -226,7 +397,6 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               </button>
             </div>
 
-            {/* Sun / Moon Theme Toggle (matching screenshot sun icon) */}
             <button
               type="button"
               onClick={() => setDarkTheme((d) => !d)}
@@ -241,7 +411,6 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               {darkTheme ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
             </button>
 
-            {/* Direct Contact Us / Chat with Our Team CTA */}
             <button
               type="button"
               onClick={onDirectContact}
@@ -249,10 +418,9 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             >
               <MessageSquare className="h-4 w-4" />
               <span className="hidden md:inline">{lang === 'rw' ? 'Twandikire' : 'Contact Us'}</span>
-              <span className="md:hidden">{lang === 'rw' ? 'Chat' : 'Chat'}</span>
+              <span className="md:hidden">Chat</span>
             </button>
 
-            {/* User Login / Portal Button */}
             {user ? (
               <div className="flex items-center gap-2">
                 <button
@@ -297,7 +465,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
         </div>
       </header>
 
-      {/* 2. PERSISTENT PROMOTIONAL ANNOUNCEMENT & CAROUSEL BANNER (Never disappears during category navigation) */}
+      {/* 2. PERSISTENT PROMOTIONAL ANNOUNCEMENT & INTERACTIVE CAROUSEL BANNER */}
       <section
         aria-label="Active Promotions"
         className={`relative z-30 border-b transition-colors duration-300 ${
@@ -330,45 +498,130 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             </div>
           </div>
 
-          {/* Persistent Discount / Promotional Carousel Banner */}
+          {/* Interactive Promotional Carousel Banner */}
           <div
-            onMouseEnter={() => setPromoPaused(true)}
+            tabIndex={0}
+            role="region"
+            aria-roledescription="carousel"
+            aria-label={lang === 'rw' ? currentSlide.headline_rw : currentSlide.headline_en}
+            onMouseEnter={() => {
+              setPromoPaused(true);
+              if (slideAnim.advanceOnHover && slides.length > 1) {
+                setPromoIdx((prev) => (prev + 1) % slides.length);
+              }
+            }}
             onMouseLeave={() => setPromoPaused(false)}
-            className="relative mx-auto max-w-3xl overflow-hidden rounded-[26px] border border-white/15 bg-gradient-to-r from-[#6D0D13] via-[#9E151E] to-[#5B0B10] shadow-2xl"
+            onFocus={() => setPromoPaused(true)}
+            onBlur={() => setPromoPaused(false)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowLeft') setPromoIdx((prev) => (prev - 1 + slides.length) % slides.length);
+              if (e.key === 'ArrowRight') setPromoIdx((prev) => (prev + 1) % slides.length);
+            }}
+            onTouchStart={(e) => {
+              touchStartX.current = e.touches[0]?.clientX ?? null;
+            }}
+            onTouchEnd={(e) => {
+              if (touchStartX.current === null || slides.length <= 1) return;
+              const delta = (e.changedTouches[0]?.clientX ?? 0) - touchStartX.current;
+              if (Math.abs(delta) > 45) {
+                setPromoIdx((prev) => (delta > 0 ? (prev - 1 + slides.length) % slides.length : (prev + 1) % slides.length));
+              }
+              touchStartX.current = null;
+            }}
+            onClick={() => {
+              if (slideAnim.expandOnClick) {
+                setExpandedPromo(currentSlide);
+              }
+            }}
+            style={{
+              backgroundColor: slideStyle.bgColor,
+              color: slideStyle.textColor,
+              ...animDurationStyle,
+            }}
+            className={`group relative mx-auto max-w-4xl overflow-hidden border border-white/15 shadow-2xl transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22C55E] ${cornerCls} ${
+              slideAnim.expandOnHover && !reducedMotion ? 'hover:scale-[1.015] hover:shadow-[0_26px_65px_rgba(0,0,0,0.45)]' : ''
+            } ${slideAnim.expandOnClick ? 'cursor-pointer' : ''}`}
           >
+            {/* Background Image or Split Thumbnail */}
             <img
+              key={currentSlide.id}
               src={currentSlide.banner_image_url}
               alt={lang === 'rw' ? currentSlide.headline_rw : currentSlide.headline_en}
               referrerPolicy="no-referrer"
-              className="pointer-events-none absolute inset-0 h-full w-full object-cover object-center opacity-45 mix-blend-luminosity transition-opacity duration-500"
+              style={animDurationStyle}
+              className={`pointer-events-none absolute inset-0 h-full w-full object-cover object-center transition-all ${
+                slideStyle.layout === 'minimal'
+                  ? 'opacity-20'
+                  : slideStyle.imagePosition === 'background'
+                  ? 'opacity-45'
+                  : 'opacity-40 mix-blend-luminosity'
+              } ${slideAnim.preset === 'zoom' && !reducedMotion ? 'scale-105 group-hover:scale-110' : ''}`}
             />
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#58080D]/90 via-[#881119]/65 to-[#58080D]/80"
+              style={{
+                background: `linear-gradient(110deg, ${slideStyle.bgColor}EE 0%, ${slideStyle.bgColor}A6 55%, ${slideStyle.bgColor}D9 100%)`,
+              }}
+              className="pointer-events-none absolute inset-0"
             />
 
             <div className="relative z-10 flex items-center justify-between gap-3 px-3 py-5 sm:px-6 sm:py-7">
-              <button
-                type="button"
-                onClick={() => setPromoIdx((prev) => (prev - 1 + slides.length) % slides.length)}
-                aria-label="Previous promotion"
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/25 text-white hover:bg-white/40 transition-colors cursor-pointer"
-              >
-                <ChevronLeft className="h-5 w-5" />
-              </button>
+              {slideAnim.showControls && slides.length > 1 ? (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPromoIdx((prev) => (prev - 1 + slides.length) % slides.length);
+                  }}
+                  aria-label="Previous promotion"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/25 text-white hover:bg-white/40 transition-colors cursor-pointer"
+                >
+                  <ChevronLeft className="h-5 w-5" />
+                </button>
+              ) : (
+                <div className="w-2 shrink-0" />
+              )}
 
-              <div className="flex-1 text-center px-2">
-                <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-amber-200">
-                  {lang === 'rw' ? currentSlide.eyebrow_rw : currentSlide.eyebrow_en}
-                </p>
-                <h2 className="mt-1 font-display text-2xl font-extrabold uppercase tracking-tight text-[#ECFDF5] drop-shadow sm:text-4xl">
-                  {lang === 'rw' ? currentSlide.headline_rw : currentSlide.headline_en}
-                </h2>
-                <div className="mt-2 flex flex-wrap items-center justify-center gap-3 sm:gap-5">
+              <div
+                className={`flex-1 px-2 flex flex-col ${
+                  slideStyle.layout === 'split'
+                    ? 'md:flex-row md:items-center md:justify-between md:gap-6 md:text-left'
+                    : slideStyle.textAlign === 'left'
+                    ? 'text-left items-start'
+                    : 'text-center items-center'
+                }`}
+              >
+                <div className={slideStyle.layout === 'split' ? 'flex-1' : 'w-full'}>
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-amber-200">
+                    {lang === 'rw' ? currentSlide.eyebrow_rw : currentSlide.eyebrow_en}
+                  </p>
+                  <h2 className={`mt-1 font-display font-extrabold uppercase tracking-tight drop-shadow ${headlineSizeCls}`}>
+                    {lang === 'rw' ? currentSlide.headline_rw : currentSlide.headline_en}
+                  </h2>
+                  {slideStyle.layout === 'spotlight' && (
+                    <p className="mt-1.5 text-xs sm:text-sm opacity-90 max-w-xl mx-auto">
+                      {lang === 'rw' ? currentSlide.announcement_rw : currentSlide.announcement_en}
+                    </p>
+                  )}
+                </div>
+
+                <div
+                  className={`mt-3 flex flex-wrap items-center gap-3 sm:gap-5 ${
+                    slideStyle.layout === 'split'
+                      ? 'md:mt-0 shrink-0'
+                      : slideStyle.textAlign === 'left'
+                      ? 'justify-start'
+                      : 'justify-center'
+                  }`}
+                >
                   <button
                     type="button"
-                    onClick={handleBookNowFromPromo}
-                    className="inline-flex min-h-[42px] items-center gap-2 rounded-full bg-[#F97316] px-5 py-2 text-xs font-bold uppercase tracking-wider text-white shadow-lg hover:bg-[#EA580C] active:scale-[0.98] transition-all cursor-pointer"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handlePromoCtaAction(currentSlide, true);
+                    }}
+                    style={{ backgroundColor: slideStyle.accentColor }}
+                    className="inline-flex min-h-[42px] items-center gap-2 rounded-full px-5 py-2 text-xs font-bold uppercase tracking-wider text-white shadow-lg hover:brightness-110 active:scale-[0.98] transition-all cursor-pointer"
                   >
                     {lang === 'rw' ? currentSlide.cta_label_rw || 'FATA GAHUNDA' : currentSlide.cta_label_en || 'BOOK NOW'}
                     <ArrowRight className="h-4 w-4" />
@@ -376,40 +629,55 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   <span className="font-display text-3xl font-extrabold text-white drop-shadow sm:text-4xl tabular-nums">
                     {currentSlide.highlight_text}
                   </span>
+                  {slideAnim.expandOnClick && (
+                    <span className="hidden sm:inline-flex items-center rounded-full border border-white/25 bg-white/10 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-white/90">
+                      {lang === 'rw' ? 'Kanda ubone byinshi' : 'Details'}
+                    </span>
+                  )}
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={() => setPromoIdx((prev) => (prev + 1) % slides.length)}
-                aria-label="Next promotion"
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/25 text-white hover:bg-white/40 transition-colors cursor-pointer"
-              >
-                <ChevronRight className="h-5 w-5" />
-              </button>
+              {slideAnim.showControls && slides.length > 1 ? (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPromoIdx((prev) => (prev + 1) % slides.length);
+                  }}
+                  aria-label="Next promotion"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-white/25 text-white hover:bg-white/40 transition-colors cursor-pointer"
+                >
+                  <ChevronRight className="h-5 w-5" />
+                </button>
+              ) : (
+                <div className="w-2 shrink-0" />
+              )}
             </div>
 
-            {/* Carousel Slide Indicators */}
-            <div className="relative z-10 flex justify-center gap-2 pb-3">
-              {slides.map((s, idx) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  aria-label={`Show promotion ${idx + 1}`}
-                  onClick={() => setPromoIdx(idx)}
-                  className={`h-1.5 rounded-full transition-all cursor-pointer ${
-                    promoIdx === idx ? 'w-6 bg-white' : 'w-2 bg-white/40 hover:bg-white/70'
-                  }`}
-                />
-              ))}
-            </div>
+            {slideAnim.showIndicators && slides.length > 1 && (
+              <div className="relative z-10 flex justify-center gap-2 pb-3">
+                {slides.map((s, idx) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    aria-label={`Show promotion ${idx + 1}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPromoIdx(idx);
+                    }}
+                    className={`h-1.5 rounded-full transition-all cursor-pointer ${
+                      promoIdx === idx ? 'w-6 bg-white' : 'w-2 bg-white/40 hover:bg-white/70'
+                    }`}
+                  />
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </section>
 
-      {/* 3. MAIN INTERACTIVE VIEWPORT (Smooth transitions without page reload) */}
+      {/* 3. MAIN INTERACTIVE VIEWPORT */}
       <main ref={sectionRef} className="relative z-10 mx-auto max-w-6xl px-4 py-8 sm:px-6 sm:py-10">
-        {/* Smooth Category Breadcrumb & Quick Switch Bar */}
         <div className="mb-8 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -475,14 +743,12 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
           </div>
         </div>
 
-        {/* ================================================================ */}
-        {/* OVERVIEW: TWO MAIN INTERACTIVE CATEGORY CARDS                     */}
-        {/* ================================================================ */}
+        {/* OVERVIEW: TWO MAIN INTERACTIVE CATEGORY CARDS */}
         {activeView === 'overview' && (
           <div className="animate-[fadeIn_240ms_ease-out]">
             <div className="grid grid-cols-1 gap-8 md:grid-cols-2 lg:gap-12">
               {/* Card 1: Design Product */}
-              <div className="flex flex-col items-center">
+              <div id="design" className="flex flex-col items-center">
                 <h2 className={`mb-5 font-display text-2xl font-normal tracking-tight sm:text-3xl ${darkTheme ? 'text-white' : 'text-[#0D1E17]'}`}>
                   Design Product
                 </h2>
@@ -527,7 +793,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               </div>
 
               {/* Card 2: Cinematography */}
-              <div className="flex flex-col items-center">
+              <div id="cinema" className="flex flex-col items-center">
                 <h2 className={`mb-5 font-display text-2xl font-normal tracking-tight sm:text-3xl ${darkTheme ? 'text-white' : 'text-[#0D1E17]'}`}>
                   Cinematography
                 </h2>
@@ -572,7 +838,6 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               </div>
             </div>
 
-            {/* Quick Capabilities Strip */}
             <div
               className={`mt-12 grid grid-cols-2 gap-6 border-y py-6 lg:grid-cols-4 ${
                 darkTheme ? 'border-white/15' : 'border-emerald-900/15'
@@ -598,10 +863,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
           </div>
         )}
 
-        {/* ================================================================ */}
-        {/* CATEGORY DETAIL VIEW: DESIGN PRODUCT OR CINEMATOGRAPHY           */}
-        {/* (Header + Promo Banner above remain 100% visible)                */}
-        {/* ================================================================ */}
+        {/* CATEGORY DETAIL VIEW */}
         {activeView !== 'overview' && (
           <div className="animate-[fadeIn_240ms_ease-out] space-y-6">
             <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/15 pb-5">
@@ -722,6 +984,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             </div>
           </div>
         </section>
+
         {/* Direct Inquiry Banner */}
         <section
           className={`mt-12 rounded-2xl border p-6 sm:p-8 flex flex-wrap items-center justify-between gap-4 ${
@@ -748,28 +1011,327 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             className="inline-flex min-h-[44px] items-center gap-2 rounded-full bg-[#22C55E] px-5 py-2.5 text-sm font-bold text-[#041812] hover:bg-[#34D399] transition-colors cursor-pointer shrink-0"
           >
             <MessageSquare className="h-4 w-4" />
-            {lang === 'rw' ? 'Chat with Our Team' : 'Chat with Our Team'}
+            {lang === 'rw' ? 'Vugana n’Itsinda Ryacu' : 'Chat with Our Team'}
           </button>
         </section>
       </main>
 
-      {/* Footer */}
+      {/* CONFIGURABLE MULTI-COLUMN FOOTER */}
       <footer className={`relative z-10 border-t ${darkTheme ? 'border-white/15 bg-[#03120D]' : 'border-emerald-900/15 bg-white'}`}>
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-4 py-8 text-xs sm:px-6">
-          <div className="flex items-center gap-3">
-            <CompanyLogo className="h-10 w-auto" darkBackground={darkTheme} />
-            <div>
-              <p className="font-display font-bold text-[#22C55E]">{brandName}</p>
-              <p className={`mt-1 ${darkTheme ? 'text-stone-400' : 'text-stone-600'}`}>{t.aboutBody}</p>
+        <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6">
+          <div className="grid grid-cols-1 gap-8 md:grid-cols-2 lg:grid-cols-4">
+            {/* Col 1: Brand, Description, Vision & Mission */}
+            <div className="space-y-3">
+              <div className="flex items-center gap-3">
+                <CompanyLogo className="h-11 w-auto" darkBackground={darkTheme} />
+                <p className="font-display text-sm font-bold text-[#22C55E]">{brandName}</p>
+              </div>
+              <p className={`text-xs leading-relaxed ${darkTheme ? 'text-stone-300' : 'text-stone-600'}`}>
+                {footerDesc}
+              </p>
+              {footerVision && (
+                <div className={`text-xs ${darkTheme ? 'text-stone-400' : 'text-stone-600'}`}>
+                  <span className="font-semibold text-[#22C55E]">{lang === 'rw' ? 'Icyerekezo:' : 'Vision:'}</span>{' '}
+                  {footerVision}
+                </div>
+              )}
+              {footerMission && (
+                <div className={`text-xs ${darkTheme ? 'text-stone-400' : 'text-stone-600'}`}>
+                  <span className="font-semibold text-[#22C55E]">{lang === 'rw' ? 'Inshingano:' : 'Mission:'}</span>{' '}
+                  {footerMission}
+                </div>
+              )}
+            </div>
+
+            {/* Col 2: Services & Quick Links */}
+            {(websiteCfg.show_catalog_services !== false || (websiteCfg.show_quick_links !== false && quickLinks.length > 0)) && (
+              <div className="space-y-3">
+                <h4 className={`font-display text-xs font-bold uppercase tracking-wider ${darkTheme ? 'text-white' : 'text-[#0D1E17]'}`}>
+                  {lang === 'rw' ? 'Serivisi & Aho Waca' : 'Services & Navigation'}
+                </h4>
+                <ul className="space-y-2 text-xs">
+                  {websiteCfg.show_catalog_services !== false && (
+                    <>
+                      <li>
+                        <button
+                          type="button"
+                          onClick={() => navigateToCategory('design')}
+                          className="text-left text-[#22C55E] hover:underline cursor-pointer"
+                        >
+                          Design Product ({designItems.length})
+                        </button>
+                      </li>
+                      <li>
+                        <button
+                          type="button"
+                          onClick={() => navigateToCategory('studio')}
+                          className="text-left text-[#22C55E] hover:underline cursor-pointer"
+                        >
+                          Cinematography & Photography ({cinemaItems.length})
+                        </button>
+                      </li>
+                      <li>
+                        <button
+                          type="button"
+                          onClick={onDirectContact}
+                          className={`text-left hover:underline cursor-pointer ${darkTheme ? 'text-stone-300 hover:text-white' : 'text-stone-700'}`}
+                        >
+                          {lang === 'rw' ? 'Twandikire kuri Reception' : 'Direct Reception Chat'}
+                        </button>
+                      </li>
+                    </>
+                  )}
+                  {websiteCfg.show_quick_links !== false &&
+                    quickLinks.map((lnk) => (
+                      <li key={lnk.id}>
+                        <button
+                          type="button"
+                          onClick={() => handleFooterNavClick(lnk.target)}
+                          className={`text-left hover:underline cursor-pointer ${darkTheme ? 'text-stone-300 hover:text-white' : 'text-stone-700'}`}
+                        >
+                          {lang === 'rw' ? lnk.label_rw || lnk.label_en : lnk.label_en}
+                        </button>
+                      </li>
+                    ))}
+                </ul>
+              </div>
+            )}
+
+            {/* Col 3: Contact & Opening Hours */}
+            <div className="space-y-3">
+              <h4 className={`font-display text-xs font-bold uppercase tracking-wider ${darkTheme ? 'text-white' : 'text-[#0D1E17]'}`}>
+                {lang === 'rw' ? 'Aho Dushobora Kuboneka' : 'Contact & Hours'}
+              </h4>
+              <div className="space-y-2 text-xs">
+                {contactAddress && (
+                  <p className={`flex items-start gap-2 ${darkTheme ? 'text-stone-300' : 'text-stone-600'}`}>
+                    <MapPin className="h-3.5 w-3.5 shrink-0 text-[#22C55E] mt-0.5" />
+                    <span>
+                      {contactAddress}
+                      {mapsHref && (
+                        <>
+                          {' '}
+                          <a
+                            href={mapsHref}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-0.5 text-[#22C55E] hover:underline"
+                          >
+                            Map <ExternalLink className="h-3 w-3" />
+                          </a>
+                        </>
+                      )}
+                    </span>
+                  </p>
+                )}
+                {contactPhone && (
+                  <a
+                    href={`tel:${contactPhone.replace(/\s+/g, '')}`}
+                    className={`flex items-center gap-2 hover:text-[#22C55E] ${darkTheme ? 'text-stone-300' : 'text-stone-700'}`}
+                  >
+                    <Phone className="h-3.5 w-3.5 text-[#22C55E]" />
+                    <span className="font-mono">{contactPhone}</span>
+                  </a>
+                )}
+                {whatsappHref && (
+                  <a
+                    href={whatsappHref}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-2 rounded-full border border-[#22C55E]/40 bg-[#22C55E]/10 px-3 py-1 text-[11px] font-semibold text-[#22C55E] hover:bg-[#22C55E]/20"
+                  >
+                    <MessageSquare className="h-3 w-3" />
+                    WhatsApp: {contactWhatsapp}
+                  </a>
+                )}
+                {contactEmail && (
+                  <a
+                    href={`mailto:${contactEmail}`}
+                    className={`flex items-center gap-2 hover:text-[#22C55E] ${darkTheme ? 'text-stone-300' : 'text-stone-700'}`}
+                  >
+                    <Mail className="h-3.5 w-3.5 text-[#22C55E]" />
+                    <span>{contactEmail}</span>
+                  </a>
+                )}
+                {(workingDays || openingHours) && (
+                  <p className={`flex items-start gap-2 ${darkTheme ? 'text-stone-400' : 'text-stone-600'}`}>
+                    <Clock className="h-3.5 w-3.5 shrink-0 text-[#22C55E] mt-0.5" />
+                    <span>
+                      {workingDays}
+                      {workingDays && openingHours ? ' · ' : ''}
+                      {openingHours}
+                    </span>
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Col 4: Social Links & Legal */}
+            <div className="space-y-3">
+              <h4 className={`font-display text-xs font-bold uppercase tracking-wider ${darkTheme ? 'text-white' : 'text-[#0D1E17]'}`}>
+                {lang === 'rw' ? 'Imbuga Nkoranyambaga & Amategeko' : 'Connect & Policies'}
+              </h4>
+              {socialLinks.length > 0 ? (
+                <div className="flex flex-wrap gap-2">
+                  {socialLinks.map((soc) => {
+                    const href = sanitizeExternalHref(soc.url);
+                    if (!href) return null;
+                    return (
+                      <a
+                        key={soc.id}
+                        href={href}
+                        target="_blank"
+                        rel="noreferrer"
+                        className={`inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[11px] font-medium transition-colors ${
+                          darkTheme
+                            ? 'border-white/15 bg-white/5 text-stone-200 hover:border-[#22C55E] hover:text-[#22C55E]'
+                            : 'border-emerald-900/15 bg-emerald-50 text-emerald-900 hover:border-[#16A34A]'
+                        }`}
+                      >
+                        {soc.label || soc.platform}
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className={`text-xs ${darkTheme ? 'text-stone-400' : 'text-stone-500'}`}>
+                  {lang === 'rw'
+                    ? 'Injira kuri porutari yacu kugira ngo udukurikire cyangwa udusabe serivisi.'
+                    : 'Sign in to track your studio orders and creative briefs in real time.'}
+                </p>
+              )}
+
+              <div className="flex flex-wrap gap-3 pt-1 text-xs">
+                {(websiteCfg.legal_privacy_en || websiteCfg.legal_privacy_rw) && (
+                  <button
+                    type="button"
+                    onClick={() => setLegalModal('privacy')}
+                    className={`underline underline-offset-4 cursor-pointer ${darkTheme ? 'text-stone-400 hover:text-white' : 'text-stone-600 hover:text-black'}`}
+                  >
+                    {lang === 'rw' ? 'Politiki y’Ibanga' : 'Privacy Policy'}
+                  </button>
+                )}
+                {(websiteCfg.legal_terms_en || websiteCfg.legal_terms_rw) && (
+                  <button
+                    type="button"
+                    onClick={() => setLegalModal('terms')}
+                    className={`underline underline-offset-4 cursor-pointer ${darkTheme ? 'text-stone-400 hover:text-white' : 'text-stone-600 hover:text-black'}`}
+                  >
+                    {lang === 'rw' ? 'Amategeko & Amabwiriza' : 'Terms of Service'}
+                  </button>
+                )}
+              </div>
             </div>
           </div>
-          <span className={darkTheme ? 'text-stone-400' : 'text-stone-600'}>
-            {locationLabel}
-          </span>
+
+          <div
+            className={`mt-8 flex flex-wrap items-center justify-between gap-4 border-t pt-5 text-xs ${
+              darkTheme ? 'border-white/10 text-stone-400' : 'border-emerald-900/10 text-stone-600'
+            }`}
+          >
+            <span>{copyrightLine}</span>
+            <span className="font-mono text-[11px]">{locationLabel}</span>
+          </div>
         </div>
       </footer>
 
-      {/* Product / Service Detail Modal */}
+      {/* EXPANDED PROMOTION DETAIL MODAL */}
+      {expandedPromo && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setExpandedPromo(null)}
+        >
+          <div
+            className={`w-full max-w-2xl overflow-hidden rounded-2xl border shadow-2xl ${
+              darkTheme ? 'border-white/20 bg-[#072219] text-white' : 'border-stone-200 bg-white text-[#0D1E17]'
+            }`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="relative aspect-[16/9] w-full bg-black/40">
+              <img
+                src={expandedPromo.banner_image_url}
+                alt={lang === 'rw' ? expandedPromo.headline_rw : expandedPromo.headline_en}
+                referrerPolicy="no-referrer"
+                className="h-full w-full object-cover"
+              />
+              <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent" />
+              <span
+                style={{ backgroundColor: expandedPromo.style_config?.accentColor || '#F97316' }}
+                className="absolute bottom-4 left-5 rounded-full px-3.5 py-1 text-xs font-extrabold text-white shadow-lg"
+              >
+                {expandedPromo.highlight_text}
+              </span>
+              <button
+                type="button"
+                onClick={() => setExpandedPromo(null)}
+                aria-label="Close promotion details"
+                className="absolute top-3 right-3 flex h-10 w-10 items-center justify-center rounded-full bg-black/70 text-white hover:bg-black cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-widest text-[#22C55E]">
+                  {lang === 'rw' ? expandedPromo.eyebrow_rw : expandedPromo.eyebrow_en}
+                </p>
+                <h3 className="mt-1 font-display text-2xl font-bold">
+                  {lang === 'rw' ? expandedPromo.headline_rw : expandedPromo.headline_en}
+                </h3>
+              </div>
+
+              <p className={`text-sm font-medium ${darkTheme ? 'text-emerald-200' : 'text-emerald-900'}`}>
+                {lang === 'rw' ? expandedPromo.announcement_rw : expandedPromo.announcement_en}
+              </p>
+
+              {(expandedPromo.full_description_en || expandedPromo.full_description_rw) && (
+                <p className={`text-sm leading-relaxed ${darkTheme ? 'text-stone-300' : 'text-stone-600'}`}>
+                  {lang === 'rw'
+                    ? expandedPromo.full_description_rw || expandedPromo.full_description_en
+                    : expandedPromo.full_description_en || expandedPromo.full_description_rw}
+                </p>
+              )}
+
+              {(expandedPromo.starts_at || expandedPromo.expires_at) && (
+                <p className="font-mono text-xs text-stone-400">
+                  {expandedPromo.starts_at ? `From: ${new Date(expandedPromo.starts_at).toLocaleDateString()} ` : ''}
+                  {expandedPromo.expires_at ? `· Valid until: ${new Date(expandedPromo.expires_at).toLocaleDateString()}` : ''}
+                </p>
+              )}
+
+              <div className={`flex flex-wrap items-center justify-between gap-3 border-t pt-4 ${darkTheme ? 'border-white/10' : 'border-stone-200'}`}>
+                <button
+                  type="button"
+                  onClick={() => handlePromoCtaAction(expandedPromo, false)}
+                  className={`rounded-full border px-4 py-2 text-xs font-semibold cursor-pointer ${
+                    darkTheme ? 'border-white/20 text-white hover:bg-white/10' : 'border-emerald-900/20 text-[#0D1E17] hover:bg-emerald-50'
+                  }`}
+                >
+                  {expandedPromo.target_department === 'design'
+                    ? lang === 'rw'
+                      ? 'Reba Ibishushanyo'
+                      : 'Explore Design Services'
+                    : lang === 'rw'
+                    ? 'Reba Serivisi za Studio'
+                    : 'Explore Cinematography'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handlePromoCtaAction(expandedPromo, true)}
+                  className="inline-flex min-h-[42px] items-center gap-2 rounded-full bg-[#22C55E] px-5 py-2 text-xs font-bold text-[#041812] hover:bg-[#34D399] cursor-pointer"
+                >
+                  {lang === 'rw' ? expandedPromo.cta_label_rw || 'FATA GAHUNDA' : expandedPromo.cta_label_en || 'BOOK NOW'}
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* PRODUCT / SERVICE DETAIL MODAL */}
       {selectedItem && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
@@ -828,6 +1390,49 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* LEGAL PRIVACY / TERMS MODAL */}
+      {legalModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setLegalModal(null)}
+        >
+          <div
+            className={`w-full max-w-xl rounded-2xl border p-6 shadow-2xl ${
+              darkTheme ? 'border-white/20 bg-[#072219] text-white' : 'border-stone-200 bg-white text-[#0D1E17]'
+            }`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-3">
+              <h3 className="font-display text-lg font-bold">
+                {legalModal === 'privacy'
+                  ? lang === 'rw'
+                    ? 'Politiki y’Ibanga'
+                    : 'Privacy Policy'
+                  : lang === 'rw'
+                  ? 'Amategeko & Amabwiriza'
+                  : 'Terms of Service'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setLegalModal(null)}
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 hover:bg-white/20 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className={`mt-4 whitespace-pre-wrap text-sm leading-relaxed ${darkTheme ? 'text-stone-300' : 'text-stone-600'}`}>
+              {legalModal === 'privacy'
+                ? lang === 'rw'
+                  ? websiteCfg.legal_privacy_rw || websiteCfg.legal_privacy_en
+                  : websiteCfg.legal_privacy_en || websiteCfg.legal_privacy_rw
+                : lang === 'rw'
+                ? websiteCfg.legal_terms_rw || websiteCfg.legal_terms_en
+                : websiteCfg.legal_terms_en || websiteCfg.legal_terms_rw}
+            </p>
           </div>
         </div>
       )}

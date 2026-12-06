@@ -156,6 +156,7 @@ export default function App() {
         <ManagerWorkspace
           user={user}
           company={company}
+          catalog={catalog}
           onUserUpdated={setUser}
           onCompanyUpdated={(updated) => {
             setCompany(updated);

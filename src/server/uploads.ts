@@ -20,25 +20,41 @@ function safeStoragePath(companyId: string, fileName: string): string {
 }
 
 export function registerUploadRoutes(app: Express): void {
-  // Initialize chunked upload (supports up to 2 GB video or large zip files)
+  // Initialize chunked upload (supports chat attachments AND field work attachments)
   app.post('/api/uploads/init', requireAuth, (req: AuthedRequest, res) => {
     const user = req.authUser!;
-    const { chatId, fileName, mimeType, totalSize, attachmentKind } = req.body || {};
+    const { chatId, scope, fileName, mimeType, totalSize, attachmentKind } = req.body || {};
 
-    if (!chatId || !fileName || typeof totalSize !== 'number' || totalSize <= 0) {
-      res.status(400).json({ error: 'chatId, fileName, and positive totalSize are required.' });
+    if (!fileName || typeof totalSize !== 'number' || totalSize <= 0) {
+      res.status(400).json({ error: 'fileName and positive totalSize are required.' });
       return;
     }
     if (totalSize > MAX_VIDEO_BYTES) {
       res.status(413).json({ error: 'Maximum file size is 2 GB.' });
       return;
     }
-    if (!canUserAccessChat(user, String(chatId))) {
-      res.status(403).json({ error: 'No access to this chat.' });
-      return;
+
+    const isFieldScope = scope === 'field_work';
+    if (isFieldScope) {
+      if (user.role === 'client') {
+        res.status(403).json({ error: 'Clients cannot upload field work files.' });
+        return;
+      }
+    } else {
+      if (!chatId) {
+        res.status(400).json({ error: 'chatId or field_work scope is required.' });
+        return;
+      }
+      if (!canUserAccessChat(user, String(chatId))) {
+        res.status(403).json({ error: 'No access to this chat.' });
+        return;
+      }
     }
 
-    const kind = ['general', 'payment_proof', 'design_proof', 'final_delivery', 'voice_note'].includes(attachmentKind)
+    const allowedKinds = ['general', 'payment_proof', 'design_proof', 'final_delivery', 'voice_note', 'field_work'];
+    const kind = isFieldScope
+      ? 'field_work'
+      : allowedKinds.includes(attachmentKind)
       ? attachmentKind
       : 'general';
 
@@ -55,7 +71,7 @@ export function registerUploadRoutes(app: Express): void {
       uploadId,
       user.company_id,
       user.id,
-      String(chatId),
+      isFieldScope ? null : String(chatId),
       String(fileName).slice(0, 180),
       String(mimeType || 'application/octet-stream').slice(0, 120),
       totalSize,
@@ -116,7 +132,7 @@ export function registerUploadRoutes(app: Express): void {
           id: string;
           company_id: string;
           uploader_id: string;
-          chat_id: string;
+          chat_id: string | null;
           original_name: string;
           mime_type: string;
           received_bytes: number;
@@ -180,6 +196,7 @@ export function registerUploadRoutes(app: Express): void {
       | {
           id: string;
           company_id: string;
+          uploader_id: string;
           chat_id: string | null;
           original_name: string;
           mime_type: string;
@@ -201,13 +218,25 @@ export function registerUploadRoutes(app: Express): void {
       return;
     }
 
-    // Final delivery links can be opened via their unguessable 40-char download_token OR by authenticated chat participants
     if (att.attachment_kind !== 'final_delivery') {
       const authHeader = req.headers.authorization;
       const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
       const queryToken = typeof req.query.auth === 'string' ? req.query.auth : null;
       const user = resolveUserFromToken(bearer || queryToken);
-      if (!user || !att.chat_id || !canUserAccessChat(user, att.chat_id)) {
+      if (!user || user.company_id !== att.company_id) {
+        res.status(403).json({ error: 'Access denied for private studio files.' });
+        return;
+      }
+      if (att.attachment_kind === 'field_work') {
+        if (user.role === 'client') {
+          res.status(403).json({ error: 'Access denied.' });
+          return;
+        }
+        if (user.role === 'worker' && att.uploader_id !== user.id) {
+          res.status(403).json({ error: 'Access denied to another worker field attachment.' });
+          return;
+        }
+      } else if (!att.chat_id || !canUserAccessChat(user, att.chat_id)) {
         res.status(403).json({ error: 'Access denied for private studio files.' });
         return;
       }
