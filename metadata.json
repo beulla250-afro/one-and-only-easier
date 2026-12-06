@@ -1,0 +1,6 @@
+{
+  "name": "Imanzi Studio & Print",
+  "description": "Design, large-format printing, and photography studio e-commerce & operations platform in Kigali, Rwanda.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
